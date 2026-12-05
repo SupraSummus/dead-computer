@@ -1,0 +1,10 @@
+{
+  "allow": [
+    "/usr",
+    "/etc",
+    "/boot",
+    "/opt",
+    "/root/.ssh",
+    "/home/debian/.ssh"
+  ]
+}

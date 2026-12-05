@@ -1,0 +1,103 @@
+"""Części wspólne nadzorcy i agenta: ramki, zapadka kluczy, połączenie TLS agenta."""
+
+import hashlib
+import hmac
+import json
+import socket
+import ssl
+import struct
+
+MAX_FRAME = 4 * 1024 * 1024
+CONFIG = "/etc/guardian/agent.json"
+
+
+class ProtocolError(Exception):
+    pass
+
+
+# --- ramki: 4 bajty długości + JSON -------------------------------------------------
+
+
+def pack(msg):
+    data = json.dumps(msg, separators=(",", ":")).encode()
+    if len(data) > MAX_FRAME:
+        raise ProtocolError("ramka za duża")
+    return struct.pack(">I", len(data)) + data
+
+
+def frame_len(header):
+    (n,) = struct.unpack(">I", header)
+    if n > MAX_FRAME:
+        raise ProtocolError("ramka za duża")
+    return n
+
+
+def parse(data):
+    try:
+        msg = json.loads(data)
+    except (ValueError, RecursionError):
+        raise ProtocolError("ramka nie jest poprawnym JSON-em")
+    if not isinstance(msg, dict) or not isinstance(msg.get("t"), str):
+        raise ProtocolError("ramka bez typu")
+    return msg
+
+
+def send(sock, msg):
+    sock.sendall(pack(msg))
+
+
+def _read(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("połączenie zamknięte")
+        buf += chunk
+    return bytes(buf)
+
+
+def recv(sock):
+    return parse(_read(sock, frame_len(_read(sock, 4))))
+
+
+# --- zapadka ------------------------------------------------------------------------
+# Raport rundy jest podpisany bieżącym kluczem, a następny klucz powstaje z bieżącego
+# i z treści raportu. Starego klucza nie da się odtworzyć z nowego.
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+
+def mac(key, body):
+    return hmac.new(key, body, hashlib.sha256).hexdigest()
+
+
+def advance(key, body):
+    return hmac.new(key, b"ratchet" + hashlib.sha256(body).digest(), hashlib.sha256).digest()
+
+
+# --- strona agenta ------------------------------------------------------------------
+
+
+def load_config():
+    with open(CONFIG) as f:
+        cfg = json.load(f)
+    cfg.setdefault("ca", "/etc/guardian/supervisor.crt")
+    cfg.setdefault("cert", "/etc/guardian/agent.crt")
+    cfg.setdefault("key", "/etc/guardian/agent.key")
+    return cfg
+
+
+def connect(cfg, timeout=120):
+    """Połączenie do nadzorcy. Ufamy wyłącznie jego przypiętemu certyfikatowi."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = False
+    ctx.load_verify_locations(cfg["ca"])
+    ctx.load_cert_chain(cfg["cert"], cfg["key"])
+    raw = socket.create_connection((cfg["host"], cfg["port"]), timeout=15)
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    sock = ctx.wrap_socket(raw)
+    sock.settimeout(timeout)
+    return sock

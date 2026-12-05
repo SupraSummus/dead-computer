@@ -1,0 +1,14 @@
+[Unit]
+Description=Guardian agent (uruchamia straznikow na zlecenie nadzorcy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -B /opt/guardian/agent.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=always
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
