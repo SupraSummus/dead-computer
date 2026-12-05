@@ -1,0 +1,5 @@
+.ssh/
+.env
+state/
+config.json
+__pycache__/
