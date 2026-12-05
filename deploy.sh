@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Wgrywa agenta na instancję i (re)startuje jego usługę. Ustawienia bierze z config.json.
+# Przygotowuje instancję, wgrywa agenta i (re)startuje jego usługę. Ustawienia bierze
+# z config.json. Każdy krok można powtarzać: bez zmian w repo nie zmienia nic na instancji.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -16,6 +17,24 @@ tar -cf - \
     set -e
     T=\$(mktemp -d)
     tar -xf - -C \$T
+
+    # Instancja ma się nie zmieniać sama: bez automatycznych aktualizacji.
+    sudo systemctl disable --quiet --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+
+    # Pamięć strażników: root nie przeczyta jej przez ptrace ani /proc/PID/mem (Yama),
+    # ani przez /proc/kcore, /dev/mem i BPF (lockdown). Obu ustawień nie da się cofnąć
+    # bez restartu, a restart nadzorca widzi.
+    echo 'kernel.yama.ptrace_scope = 3' | sudo install -m 644 /dev/stdin /etc/sysctl.d/90-guardian.conf
+    sudo sysctl -q -p /etc/sysctl.d/90-guardian.conf
+    G=/etc/default/grub.d/90-guardian.cfg
+    L='GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX lockdown=confidentiality\"'
+    if [ \"\$(cat \$G 2>/dev/null)\" != \"\$L\" ]; then
+      echo \"\$L\" | sudo install -m 644 /dev/stdin \$G
+      sudo update-grub 2>/dev/null
+    fi
+    grep -q '\[confidentiality\]' /sys/kernel/security/lockdown ||
+      echo confidentiality | sudo tee /sys/kernel/security/lockdown >/dev/null
+
     sudo install -d -m 755 /opt/guardian
     sudo install -d -m 700 /etc/guardian
     sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py \$T/agent.py /opt/guardian/

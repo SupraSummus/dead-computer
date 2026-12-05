@@ -387,6 +387,10 @@ class Supervisor:
         self.events.emit("INFO", "wzorzec-start", guard=g.id, roots=",".join(cfg["roots"]))
         b = Baseline()
         b.roots = list(cfg["roots"])
+        b.exclude = list(cfg["exclude"])
+        b.argv_free = list(cfg["argv_free"])
+        for root in b.roots:
+            b.entries[root] = {"m": None}
         queue = list(cfg["roots"])
         while queue:
             batch, queue = queue[:40], queue[40:]
@@ -410,14 +414,18 @@ class Supervisor:
                     b.set_hash(p, r["sha"])
                 else:
                     self.events.emit("WARN", "wzorzec-plik-bez-hasha", path=p, why=str(r.get("err")))
-        socks, mods = await self.round(g, [{"op": "socks"}, {"op": "mods"}], timeout)
-        b.socks, b.mods = socks["l"], mods["m"]
+        socks, mods, procs, kern = await self.round(
+            g, [{"op": "socks"}, {"op": "mods"}, {"op": "procs"}, {"op": "kern"}], timeout
+        )
+        b.socks, b.mods, b.kern = socks["l"], mods["m"], kern["k"]
+        b.set_procs(procs["p"], self.is_guard)
         b._index()
         b.save(self.baseline_path)
         self.baseline = b
         self.factory = Factory(cfg, b, self.rng)
         self.events.emit(
-            "INFO", "wzorzec-gotowy", pliki=len(files), katalogi=len(b.dirs()), nasluchy=len(b.socks), moduly=len(b.mods)
+            "INFO", "wzorzec-gotowy", pliki=len(files), katalogi=len(b.dirs()), nasluchy=len(b.socks), moduly=len(b.mods),
+            procesy=len(b.procs),
         )
         self.fill()
 
@@ -450,7 +458,13 @@ class Supervisor:
                 out += b.check_ls(d, r)
             return out
         if op == "procs":
-            return b.check_procs(res["p"])
+            pids = {o.pid for o in self.guards.values()} | self.retired
+            return b.check_procs(res["p"], res["x"], self.cfg["proc_age"], self.is_guard, pids)
+        if op == "conns":
+            allowed = [["tcp", self.cfg["public_host"], self.cfg["listen_port"]], *self.cfg["allow_out"]]
+            return b.check_conns(res["c"], allowed)
+        if op == "kern":
+            return b.check_kern(res["k"])
         if op == "socks":
             return b.check_socks(res["l"])
         if op == "mods":
@@ -460,6 +474,10 @@ class Supervisor:
         if op == "peer":
             return self.check_peers(task["ids"], res["r"])
         return []
+
+    def is_guard(self, p):
+        """Strażnika poznajemy po wierszu poleceń, a potem pytamy, czy sami go uruchomiliśmy."""
+        return p["argv"].endswith(" " + self.cfg["agent_dir"] + "/guard.py")
 
     def check_self(self, g, res):
         out = []

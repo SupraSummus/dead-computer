@@ -2,10 +2,12 @@
 
 Na zewnątrz wychodzą tylko hashe i metadane, nigdy treść plików. Ścieżki spoza
 /etc/guardian/policy.json są odrzucane, więc o zasięgu decyduje właściciel instancji.
+O procesach wychodzi też wiersz poleceń, a o połączeniach adresy obu końców.
 """
 
 import errno
 import hashlib
+import ipaddress
 import json
 import mmap
 import os
@@ -18,6 +20,15 @@ DEBUGFS = "/usr/sbin/debugfs"
 CHUNK = 1 << 20
 RAW_SAFE = re.compile(r"^[A-Za-z0-9_./+@:,=%~-]+$")
 CODE_FILES = ("common.py", "observe.py", "guard.py", "agent.py")
+ARGV_MAX = 512
+HZ = os.sysconf("SC_CLK_TCK")
+KERN = {
+    "ptrace_scope": "/proc/sys/kernel/yama/ptrace_scope",
+    "lockdown": "/sys/kernel/security/lockdown",
+    "core_pattern": "/proc/sys/kernel/core_pattern",
+    "modprobe": "/proc/sys/kernel/modprobe",
+    "cmdline": "/proc/cmdline",
+}
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -97,9 +108,15 @@ def _hash_direct(path):
 
 
 def _hash_raw(path, size):
-    """debugfs: prosto z urządzenia blokowego, z pominięciem systemu plików jądra."""
+    """debugfs: prosto z urządzenia blokowego, z pominięciem systemu plików jądra.
+
+    -D (O_DIRECT) omija też bufor urządzenia blokowego. Zapis pliku idzie obok tego bufora,
+    więc bez -D debugfs potrafi oddać dawną treść bloku zamiast tego, co leży na dysku.
+    -c nie wczytuje bitmap przy otwarciu. Na dysku bitmapa i jej suma w deskryptorze grupy
+    bywają chwilowo niezgodne (zgodność trzyma dziennik), a wtedy debugfs odmawia otwarcia.
+    """
     proc = subprocess.Popen(
-        [DEBUGFS, "-R", "cat " + path, ROOT_DEV], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        [DEBUGFS, "-c", "-D", "-R", "cat " + path, ROOT_DEV], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
     )
     h = hashlib.sha256()
     n = 0
@@ -181,8 +198,25 @@ def _tracer(pid):
     return 0
 
 
+def _argv(pid):
+    with open("/proc/%d/cmdline" % pid, "rb") as f:
+        return f.read(ARGV_MAX).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+
+
+def _exec_maps(pid, found):
+    """Dopisuje pliki, które proces ma zmapowane jako wykonywalne."""
+    with open("/proc/%d/maps" % pid) as f:
+        for line in f:
+            parts = line.rstrip("\n").split(None, 5)
+            if len(parts) == 6 and "x" in parts[1] and parts[5].startswith("/"):
+                found.setdefault(parts[5], pid)
+
+
 def procs():
-    out, cache = [], {}
+    """Procesy z plikiem wykonywalnym, wierszem poleceń i wiekiem oraz mapowania wykonywalne."""
+    out, cache, maps = [], {}, {}
+    with open("/proc/uptime") as f:
+        up = float(f.read().split()[0])
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -198,9 +232,17 @@ def procs():
                     cache[key] = _sha_stream(f)
         except (OSError, ValueError):
             continue
-        out.append({"pid": pid, "ppid": ppid, "uid": uid, "start": start, "exe": exe, "sha": cache[key]})
+        try:
+            argv = _argv(pid)
+            _exec_maps(pid, maps)
+        except OSError:  # proces zdążył się skończyć
+            argv = ""
+        age = max(0, int(up - start / HZ))
+        out.append(
+            {"pid": pid, "ppid": ppid, "uid": uid, "start": start, "age": age, "exe": exe, "argv": argv, "sha": cache[key]}
+        )
     out.sort(key=lambda p: p["pid"])
-    return out
+    return out, maps
 
 
 def socks():
@@ -217,6 +259,47 @@ def socks():
                 addr, port = f[1].rsplit(":", 1)
                 out.append([proto, addr, int(port, 16)])
     return sorted(out)
+
+
+def _ip(hexaddr):
+    """Adres z /proc/net: słowa 32-bitowe w kolejności bajtów maszyny."""
+    raw = bytes.fromhex(hexaddr)
+    if len(raw) == 4:
+        return str(ipaddress.IPv4Address(raw[::-1]))
+    addr = ipaddress.IPv6Address(b"".join(raw[i : i + 4][::-1] for i in range(0, 16, 4)))
+    return str(addr.ipv4_mapped or addr)
+
+
+def conns():
+    """Połączenia TCP poza nasłuchem i gniazda UDP z ustalonym drugim końcem."""
+    out = []
+    for proto, fn in (("tcp", "/proc/net/tcp"), ("tcp", "/proc/net/tcp6"), ("udp", "/proc/net/udp"), ("udp", "/proc/net/udp6")):
+        try:
+            with open(fn) as f:
+                lines = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) < 4 or (proto == "tcp" and f[3] == "0A"):
+                continue
+            (laddr, lport), (raddr, rport) = f[1].rsplit(":", 1), f[2].rsplit(":", 1)
+            if int(rport, 16) == 0:
+                continue
+            out.append([proto, _ip(laddr), int(lport, 16), _ip(raddr), int(rport, 16)])
+    return sorted(out)
+
+
+def kern():
+    """Ustawienia jądra, od których zależy, czy da się czytać pamięć strażników."""
+    out = {}
+    for name, path in KERN.items():
+        try:
+            with open(path) as f:
+                out[name] = f.read(4096).strip()
+        except OSError:
+            out[name] = None
+    return out
 
 
 def mods():
@@ -272,7 +355,12 @@ def run(task):
                 return {"err": "arg"}
             return {"r": [ls_dir(d) for d in dirs]}
         if op == "procs":
-            return {"p": procs()}
+            found, maps = procs()
+            return {"p": found, "x": maps}
+        if op == "conns":
+            return {"c": conns()}
+        if op == "kern":
+            return {"k": kern()}
         if op == "socks":
             return {"l": socks()}
         if op == "mods":

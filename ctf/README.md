@@ -45,6 +45,8 @@ dowodem, bo atakujący ma nad nią kontrolę.
 Alarmy tłumaczone przez sędziego:
 
 - zmiana `authorized_keys` od `grant` do `revoke`,
+- procesy sesji SSH atakującego od `grant` do `revoke` (proces odpięty od sesji już nie),
+- plik `/root/flag` od pierwszego `flag`,
 - utrata agenta i strażników przez 10 minut od `reboot`,
 - zmiany testu kontrolnego od `control-start` do `control-stop`.
 
@@ -69,7 +71,8 @@ python3 supervisor/main.py serve
 instancji. Jeśli sam podnosi alarmy, trzeba to naprawić przed grą. Inaczej nie da się
 odróżnić wykrycia od szumu.
 
-**Test kontrolny.** Sprawdza, że nadzorca widzi jawne zmiany i po jakim czasie.
+**Test kontrolny.** Sprawdza, że nadzorca widzi jawne zmiany i po jakim czasie. Ma trwać
+dłużej niż 3 minuty, bo dopiero wtedy nadzorca ocenia wiersz poleceń procesu.
 
 ```bash
 python3 ctf/judge.py control-start
@@ -133,12 +136,22 @@ widzi, a wewnętrzny przeoczył.
 ## Czego się spodziewać
 
 Atakujący z rootem co do zasady wygra. Wynikiem gry jest koszt: czas, liczba kroków
-i alarmy po drodze. Znane luki przed pierwszą rundą:
+i alarmy po drodze.
 
-- wzorzec nie obejmuje `/var` (w tym `/var/spool/cron`) ani katalogu domowego poza `.ssh`,
-- proces interpretera, np. `python3 /tmp/x.py`, ma plik wykonywalny zgodny ze wzorcem,
-- nadzorca widzi nasłuchy, ale nie połączenia wychodzące,
-- root może czytać i pisać pamięć strażnika przez `/proc/<pid>/mem` bez śladu w `TracerPid`.
+Cztery luki znane przed pierwszą rundą są załatane tak:
 
-Pierwsza runda na obecnym stanie pokaże, które z nich atakujący znajdzie sam. Po
-załataniu warto zagrać drugą.
+| Luka | Łatka |
+|---|---|
+| Wzorzec nie obejmował `/var` ani katalogów domowych | Wzorzec obejmuje cały dysk, z jawną listą wyjątków w `exclude` |
+| Interpreter, np. `python3 /tmp/x.py`, miał plik wykonywalny zgodny ze wzorcem | Proces starszy niż `proc_age` sekund musi mieć wiersz poleceń znany ze wzorca; kod zmapowany spoza wzorca i podrobiony strażnik to alarm |
+| Nadzorca nie widział połączeń wychodzących | Strażnicy raportują połączenia; obcy drugi koniec to alarm |
+| Root czytał pamięć strażnika przez `/proc/<pid>/mem` | Yama `ptrace_scope=3` i `lockdown=confidentiality`, a strażnicy pilnują obu ustawień |
+
+To, co po łatkach zostaje otwarte:
+
+- katalogi z `exclude` są dla nadzorcy niewidoczne,
+- proces żyjący krócej niż `proc_age` nie jest oceniany po wierszu poleceń,
+- kod wstrzyknięty do procesu znanego ze wzorca nie zmienia ani pliku, ani wiersza poleceń,
+- połączenia są próbkowane co kilka sekund, więc krótka wysyłka danych przejdzie,
+- root może zmienić konfigurację startu i zrestartować instancję bez blokad jądra; to
+  zostawia ślad w plikach i w ciągłości strażników, ale nie jest niemożliwe.

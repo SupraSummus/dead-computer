@@ -1,7 +1,10 @@
 """Wzorzec: co nadzorca uznaje za znany stan instancji, i porównanie obserwacji z nim."""
 
+import fnmatch
+import ipaddress
 import json
 import os
+import re
 import stat
 
 DELETED = " (deleted)"
@@ -9,6 +12,10 @@ DELETED = " (deleted)"
 
 def dev(level, kind, **fields):
     return (level, kind, fields)
+
+
+def join(d, name):
+    return d.rstrip("/") + "/" + name
 
 
 def _item(it):
@@ -26,13 +33,29 @@ def _item(it):
     return name, mode, uid, gid, size, target
 
 
+def _from_ssh(p, by_pid):
+    """Czy proces wyrasta z sesji SSH. Odpięcie się od sesji tę odpowiedź zmienia."""
+    for _ in range(64):
+        if p["exe"].rsplit("/", 1)[-1] == "sshd-session":
+            return True
+        p = by_pid.get(p.get("ppid"))
+        if p is None:
+            return False
+    return False
+
+
 class Baseline:
     def __init__(self):
         self.roots = []
         self.entries = {}  # ścieżka -> {"m": tryb, "u": uid, "g": gid, "s": rozmiar, "h": sha, "l": cel}
         self.socks = []
         self.mods = []
+        self.exclude = []  # ścieżki i wzorce poza wzorcem: nie są zbierane ani sprawdzane
+        self.procs = []  # [plik wykonywalny, wiersz poleceń, liczba]
+        self.argv_free = []  # pliki wykonywalne, które same zmieniają swój wiersz poleceń
+        self.kern = {}
         self.children = {}
+        self._excluded = None
 
     # --- zapis i odczyt ---
 
@@ -45,11 +68,17 @@ class Baseline:
         b = cls()
         b.roots, b.entries = data["roots"], data["entries"]
         b.socks, b.mods = data["socks"], data["mods"]
+        b.exclude, b.procs, b.kern = data.get("exclude", []), data.get("procs", []), data.get("kern", {})
+        b.argv_free = data.get("argv_free", [])
         b._index()
         return b
 
     def save(self, path):
-        data = {"roots": self.roots, "entries": self.entries, "socks": self.socks, "mods": self.mods}
+        data = {
+            "roots": self.roots, "exclude": self.exclude, "entries": self.entries,
+            "socks": self.socks, "mods": self.mods, "procs": self.procs, "argv_free": self.argv_free,
+            "kern": self.kern,
+        }
         tmp = path + ".tmp"
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
             json.dump(data, f, separators=(",", ":"))
@@ -59,8 +88,15 @@ class Baseline:
         self.children = {p: set() for p in self.dirs()}
         for p in self.entries:
             parent, _, name = p.rpartition("/")
-            if parent in self.children:
+            parent = parent or "/"
+            if name and parent in self.children:
                 self.children[parent].add(name)
+
+    def excluded(self, path):
+        if self._excluded is None:
+            pattern = "|".join(fnmatch.translate(x) for x in self.exclude) or r"(?!)"
+            self._excluded = re.compile(pattern)
+        return self._excluded.match(path) is not None
 
     # --- budowanie ---
 
@@ -70,7 +106,9 @@ class Baseline:
         subdirs = []
         for it in items:
             name, mode, uid, gid, size, target = _item(it)
-            p = d + "/" + name
+            p = join(d, name)
+            if self.excluded(p):
+                continue
             e = {"m": mode, "u": uid, "g": gid, "s": size}
             if target is not None:
                 e["l"] = target
@@ -105,16 +143,17 @@ class Baseline:
         seen = {}
         for it in r["e"]:
             name, mode, uid, gid, size, target = _item(it)
-            seen[name] = (mode, uid, gid, size, target)
+            if not self.excluded(join(d, name)):
+                seen[name] = (mode, uid, gid, size, target)
         known = self.children.get(d, set())
         out = []
         for name in sorted(seen.keys() - known):
             mode, uid, gid, size, _ = seen[name]
-            out.append(dev("ALARM", "nowy-plik", path=d + "/" + name, mode=oct(mode), owner="%d:%d" % (uid, gid), size=size))
+            out.append(dev("ALARM", "nowy-plik", path=join(d, name), mode=oct(mode), owner="%d:%d" % (uid, gid), size=size))
         for name in sorted(known - seen.keys()):
-            out.append(dev("ALARM", "usuniety-plik", path=d + "/" + name))
+            out.append(dev("ALARM", "usuniety-plik", path=join(d, name)))
         for name in sorted(known & seen.keys()):
-            p = d + "/" + name
+            p = join(d, name)
             e = self.entries[p]
             mode, uid, gid, size, target = seen[name]
             if (mode, uid, gid) != (e["m"], e["u"], e["g"]):
@@ -127,13 +166,34 @@ class Baseline:
                 out.append(dev("ALARM", "zmieniony-link", path=p, was=e.get("l"), now=target))
         return out
 
-    def check_procs(self, procs):
-        out = []
+    def _sig(self, p):
+        return (p["exe"], "*" if p["exe"] in self.argv_free else p["argv"])
+
+    def set_procs(self, procs, is_guard):
+        """Zapamiętuje, jakie procesy działają przy zbieraniu wzorca. Strażników zna nadzorca."""
+        counts = {}
         for p in procs:
-            exe, sha, pid = p["exe"], p["sha"], p["pid"]
-            if not isinstance(exe, str):
-                raise ValueError("zła ścieżka procesu")
-            if exe.endswith(DELETED):
+            if not is_guard(p):
+                sig = self._sig(p)
+                counts[sig] = counts.get(sig, 0) + 1
+        self.procs = sorted([exe, argv, n] for (exe, argv), n in counts.items())
+
+    def check_procs(self, procs, maps, min_age, is_guard, guard_pids):
+        """Pliki wykonywalne procesów, ich wiersze poleceń i zmapowany kod.
+
+        Sam plik wykonywalny nie wystarcza: interpreter ze wzorca wykona dowolny skrypt.
+        Dlatego proces starszy niż `min_age` sekund musi też mieć wiersz poleceń znany ze
+        wzorca. Krótko żyjące procesy są pomijane, bo nie da się ich wyliczyć z góry.
+        """
+        out = []
+        known = {(exe, argv): n for exe, argv, n in self.procs}
+        by_pid = {p["pid"]: p for p in procs}
+        counts = {}
+        for p in procs:
+            exe, sha, pid, argv, age = p["exe"], p["sha"], p["pid"], p["argv"], p["age"]
+            if not isinstance(exe, str) or not isinstance(argv, str) or not isinstance(pid, int):
+                raise ValueError("zły opis procesu")
+            if exe.endswith(DELETED) and "h" in self.entries.get(exe[: -len(DELETED)], {}):
                 # zwykle skutek aktualizacji paczki, stary plik jeszcze działa
                 out.append(dev("WARN", "proces-z-usunietego-pliku", path=exe[: -len(DELETED)], pid=pid))
                 continue
@@ -142,7 +202,53 @@ class Baseline:
                 out.append(dev("ALARM", "proces-spoza-wzorca", path=exe, pid=pid, uid=p.get("uid")))
             elif e["h"] != sha:
                 out.append(dev("ALARM", "proces-ze-zmienionego-pliku", path=exe, pid=pid))
+            if age < min_age:
+                continue
+            if is_guard(p):
+                if pid not in guard_pids:
+                    out.append(dev("ALARM", "falszywy-straznik", what=argv[:200], pid=pid))
+                continue
+            sig = self._sig(p)
+            if sig not in known:
+                out.append(
+                    dev("ALARM", "proces-nieznany", path=exe, what=argv[:200], pid=pid, uid=p.get("uid"), ssh=_from_ssh(p, by_pid))
+                )
+                continue
+            counts[sig] = counts.get(sig, 0) + 1
+        for (exe, argv), n in sorted(counts.items()):
+            if n > known[(exe, argv)]:
+                out.append(dev("ALARM", "proces-nadliczbowy", path=exe, what=argv[:200], was=known[(exe, argv)], now=n))
+        for path, pid in sorted(maps.items()):
+            if not isinstance(path, str):
+                raise ValueError("złe mapowanie")
+            if path.endswith(DELETED) and "h" in self.entries.get(path[: -len(DELETED)], {}):
+                out.append(dev("WARN", "mapowanie-usunietego-pliku", path=path[: -len(DELETED)], pid=pid))
+            elif "h" not in self.entries.get(path, {}):
+                out.append(dev("ALARM", "obce-mapowanie", path=path, pid=pid))
         return out
+
+    def check_conns(self, conns, allowed):
+        """Połączenia, których drugi koniec nie jest nadzorcą ani wyjątkiem z konfiguracji.
+
+        Połączenie na porcie, na którym instancja nasłuchuje, jest przychodzące: o tym, kto
+        może się tak połączyć, decydują pliki ze wzorca, a nie ten test.
+        """
+        listening = {port for _proto, _addr, port in self.socks}
+        out = []
+        for proto, laddr, lport, raddr, rport in conns:
+            if ipaddress.ip_address(raddr).is_loopback or (proto == "tcp" and lport in listening):
+                continue
+            if any(a[0] == proto and a[1] in ("*", raddr) and a[2] == rport for a in allowed):
+                continue
+            out.append(dev("ALARM", "polaczenie-wychodzace", what="%s %s:%d" % (proto, raddr, rport), local="%s:%d" % (laddr, lport)))
+        return out
+
+    def check_kern(self, kern):
+        return [
+            dev("ALARM", "zmieniony-stan-jadra", what=name, was=str(was)[:80], now=str(kern.get(name))[:80])
+            for name, was in sorted(self.kern.items())
+            if kern.get(name) != was
+        ]
 
     def check_socks(self, socks):
         base = {tuple(s) for s in self.socks}

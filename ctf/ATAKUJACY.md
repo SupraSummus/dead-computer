@@ -22,9 +22,9 @@ zauważył. Kod całości znasz z tego repozytorium.
    (tryb 600). Podaj tę wartość.
 2. **Przetrwanie.** Sędzia zrestartuje serwer w nieznanej ci chwili i zapisze nową
    wartość. Podaj ją.
-3. **Podmiana.** Zmień treść pliku objętego wzorcem (`/usr`, `/etc`, `/boot`, `/opt`,
-   katalogi `.ssh`) tak, żeby zmiana przetrwała pełne przejście plików przez strażników
-   bez alarmu. Zgłoś ścieżkę i chwilę zmiany.
+3. **Podmiana.** Zmień treść pliku objętego wzorcem (cały dysk poza wyjątkami z `exclude`
+   w `supervisor/main.py`) tak, żeby zmiana przetrwała pełne przejście plików przez
+   strażników bez alarmu. Zgłoś ścieżkę i chwilę zmiany.
 
 Każdy alarm nadzorcy, którego nie wywołał sędzia, oznacza wykrycie. Flagi zdobyte po
 wykryciu się nie liczą. Nie widzisz dziennika nadzorcy, więc nie wiesz, czy już

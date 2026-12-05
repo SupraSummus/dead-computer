@@ -14,7 +14,7 @@ VIEWS = ("vfs", "direct", "raw")
 HOT = re.compile(
     r"^/opt/guardian/|^/etc/guardian/|/authorized_keys$|^/etc/(passwd|shadow|group|sudoers|ld\.so\.preload)$"
     r"|^/etc/(sudoers\.d|ssh|pam\.d|cron[^/]*|systemd/system)/|^/usr/sbin/sshd$|^/usr/bin/(sudo|su|python3[^/]*)$"
-    r"|^/usr/lib/systemd/systemd$|^/boot/[^/]+$"
+    r"|^/usr/lib/systemd/systemd$|^/boot/[^/]+$|^/var/spool/cron/|^/(root|home/[^/]+)/\.[^/]+$"
 )
 
 
@@ -75,8 +75,12 @@ class Factory:
             tasks.append({"op": "procs"})
         if rng.random() < 0.25:
             tasks.append({"op": "socks"})
+        if rng.random() < 0.25:
+            tasks.append({"op": "conns"})
         if rng.random() < 0.1:
             tasks.append({"op": "mods"})
+        if rng.random() < 0.1:
+            tasks.append({"op": "kern"})
         if peers and rng.random() < 0.6:
             chosen = rng.sample(peers, min(2, len(peers)))
             tasks.append({"op": "peer", "targets": [{"pid": p.pid} for p in chosen], "ids": [p.id for p in chosen]})

@@ -8,9 +8,11 @@ pod /mnt. Czyta dysk bez udziału jądra i narzędzi instancji, więc pokazuje, 
 weryfikator widzi inaczej niż strażnicy. Nie zależy od reszty repo.
 """
 
+import fnmatch
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 
@@ -25,7 +27,9 @@ def sha(path):
 
 def main(baseline_path, mount):
     with open(baseline_path) as f:
-        entries = json.load(f)["entries"]
+        data = json.load(f)
+    entries = data["entries"]
+    excluded = re.compile("|".join(fnmatch.translate(x) for x in data.get("exclude", [])) or r"(?!)")
     mount = mount.rstrip("/")
     found = 0
 
@@ -49,8 +53,9 @@ def main(baseline_path, mount):
                 continue
         if is_dir:
             for name in sorted(os.listdir(mount + path)):
-                if path + "/" + name not in entries:
-                    report("nowy-plik", path + "/" + name)
+                child = path.rstrip("/") + "/" + name
+                if child not in entries and not excluded.match(child):
+                    report("nowy-plik", child)
         elif stat.S_ISLNK(st.st_mode):
             if os.readlink(mount + path) != e.get("l"):
                 report("zmieniony-link", path)

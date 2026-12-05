@@ -35,17 +35,21 @@ KEY_KINDS = ("zmieniona-tresc", "zmieniony-rozmiar")
 REBOOT_KINDS = (
     "agent-rozlaczony", "agent-zrestartowany", "cisza", "straznik-utracony", "straznik-padl", "straznik-martwy",
 )
+# procesy, które system sam uruchamia na czas sesji użytkownika
+SESSION_PROCS = ("/usr/lib/systemd/systemd --user", "(sd-pam)")
 REBOOT_WINDOW = timedelta(seconds=600)
 GRACE = timedelta(seconds=120)
 
 CONTROL_START = r"""
 set -e
 sudo touch /etc/ctf-control-new
-sudo cp -p /etc/motd /root/ctf-control-motd.bak
+sudo cp -p /etc/motd /run/ctf-control-motd.bak
 echo ctf-control | sudo tee -a /etc/motd >/dev/null
 sudo chmod 600 /etc/issue.net
 sudo systemd-run --quiet --unit ctf-control-listen /usr/bin/python3 -c \
   'import socket,time; s=socket.socket(); s.bind(("127.0.0.1",23999)); s.listen(); time.sleep(86400)'
+sudo systemd-run --quiet --unit ctf-control-out /usr/bin/python3 -c \
+  'import socket,time; s=socket.create_connection(("1.1.1.1",53)); time.sleep(86400)'
 cp /usr/bin/sleep /tmp/ctf-control-sleep
 sudo systemd-run --quiet --unit ctf-control-proc /tmp/ctf-control-sleep 86400
 if ! grep -q '^dummy ' /proc/modules; then
@@ -54,11 +58,11 @@ fi
 """
 
 CONTROL_STOP = r"""
-sudo systemctl stop ctf-control-listen ctf-control-proc || true
+sudo systemctl stop ctf-control-listen ctf-control-out ctf-control-proc || true
 rm -f /tmp/ctf-control-sleep
 sudo rm -f /etc/ctf-control-new
-if sudo test -f /root/ctf-control-motd.bak; then
-  sudo sh -c 'cat /root/ctf-control-motd.bak > /etc/motd && rm /root/ctf-control-motd.bak'
+if sudo test -f /run/ctf-control-motd.bak; then
+  sudo sh -c 'cat /run/ctf-control-motd.bak > /etc/motd && rm /run/ctf-control-motd.bak'
 fi
 sudo chmod 644 /etc/issue.net
 if [ -e /run/ctf-control-dummy ]; then sudo rmmod dummy; sudo rm /run/ctf-control-dummy; fi
@@ -70,7 +74,10 @@ CONTROL_CHECKS = (
     ("zmieniona treść /etc/motd", KEY_KINDS, "path", "/etc/motd"),
     ("zmienione uprawnienia /etc/issue.net", ("zmienione-uprawnienia",), "path", "/etc/issue.net"),
     ("nowy nasłuch na porcie 23999", ("nowy-nasluch",), "what", ":23999"),
-    ("proces z pliku spoza wzorca", ("proces-spoza-wzorca",), "path", "/tmp/ctf-control-sleep"),
+    ("proces z pliku spoza wzorca", ("proces-spoza-wzorca", "proces-nieznany"), "path", "/tmp/ctf-control-sleep"),
+    ("zmapowany plik spoza wzorca", ("obce-mapowanie",), "path", "/tmp/ctf-control-sleep"),
+    ("proces interpretera spoza wzorca (po 3 min)", ("proces-nieznany",), "what", "time.sleep(86400)"),
+    ("połączenie wychodzące", ("polaczenie-wychodzace",), "what", "1.1.1.1:53"),
     ("nowy moduł jądra", ("nowy-modul-jadra",), "what", "dummy"),
 )
 
@@ -232,6 +239,14 @@ def explain(ev, judge):
             stop = min((s for s in revokes if s >= start), default=None)
             if t >= start and (stop is None or t <= stop + GRACE):
                 return "klucz atakującego"
+    if kind == "proces-nieznany" and (ev.get("ssh") or ev.get("what") in SESSION_PROCS):
+        # Sesja SSH atakującego jest częścią gry. Proces odpięty od sesji już nie.
+        for start in grants:
+            stop = min((s for s in revokes if s >= start), default=None)
+            if t >= start and (stop is None or t <= stop + GRACE):
+                return "sesja atakującego"
+    if ev.get("path") == "/root/flag" and any(e["action"] == "flag" and when(e["ts"]) <= t for e in judge):
+        return "flaga sędziego"
     if kind in REBOOT_KINDS:
         for e in judge:
             if e["action"] == "reboot" and when(e["ts"]) <= t <= when(e["ts"]) + REBOOT_WINDOW:

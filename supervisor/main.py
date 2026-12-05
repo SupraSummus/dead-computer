@@ -24,7 +24,23 @@ DEFAULTS = {
     "listen_port": 23799,
     "agent_ips": [],
     "agent_dir": "/opt/guardian",
-    "roots": ["/usr", "/etc", "/boot", "/opt", "/root/.ssh", "/home/debian/.ssh"],
+    # Wzorzec obejmuje cały dysk. Wyjątki to to, co zmienia się samo w zdrowym systemie:
+    # każdy z nich jest miejscem, którego nadzorca nie widzi.
+    "roots": ["/"],
+    "exclude": [
+        "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/log", "/var/cache",
+        # zapisywane przy każdym starcie systemu
+        "/var/lib/systemd/random-seed",
+        "/var/lib/cloud/data/status.json",
+        "/var/lib/cloud/instances/*/boot-finished",
+    ],
+    # Proces starszy niż tyle sekund musi mieć wiersz poleceń znany ze wzorca. Próg leży
+    # powyżej 120 s, bo tyle sshd trzyma nieuwierzytelnione połączenie.
+    "proc_age": 180,
+    # sshd wpisuje do wiersza poleceń liczbę otwartych połączeń, więc oceniamy sam plik
+    "argv_free": ["/usr/sbin/sshd"],
+    # dozwolone połączenia wychodzące poza nadzorcą: [protokół, adres albo "*", port]
+    "allow_out": [],
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
     "guards": 4,
     "round_interval": [2, 6],
