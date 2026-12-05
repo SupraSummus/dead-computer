@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Nadzorca.
+
+    python3 supervisor/main.py pki      # certyfikaty obu stron do state/pki/
+    ./deploy.sh                         # agent na instancję
+    python3 supervisor/main.py serve    # nasłuch; bez wzorca najpierw go zbiera
+
+Ustawienia są w config.json (wzór: config.example.json). Wzorzec, klucze i dziennik
+zdarzeń leżą w state/. Nowy wzorzec: usuń state/baseline.json i uruchom serve.
+"""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STATE = ROOT / "state"
+
+DEFAULTS = {
+    "listen_host": "0.0.0.0",
+    "listen_port": 23799,
+    "agent_ips": [],
+    "agent_dir": "/opt/guardian",
+    "roots": ["/usr", "/etc", "/boot", "/opt", "/root/.ssh", "/home/debian/.ssh"],
+    # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
+    "guards": 4,
+    "round_interval": [2, 6],
+    "hash_batch": 40,
+    "ls_batch": 16,
+    "guard_lifetime": [180, 900],
+    "round_timeout": 30,
+    "enroll_timeout": 180,
+    "give_up": 300,
+}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    with open(ROOT / "config.json") as f:
+        cfg.update(json.load(f))
+    return cfg
+
+
+def cmd_pki():
+    pki = STATE / "pki"
+    pki.mkdir(parents=True, exist_ok=True)
+    os.chmod(pki, 0o700)
+    for name in ("supervisor", "agent"):
+        key, crt = pki / (name + ".key"), pki / (name + ".crt")
+        if key.exists():
+            print("jest już:", key)
+            continue
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-days", "3650", "-subj", "/CN=guardian-" + name, "-keyout", str(key), "-out", str(crt)],
+            check=True, stderr=subprocess.DEVNULL,
+        )
+        os.chmod(key, 0o600)
+        print("utworzono:", key)
+
+
+def cmd_serve():
+    from core import Supervisor
+
+    STATE.mkdir(exist_ok=True)
+    try:
+        asyncio.run(Supervisor(load_config(), STATE).serve())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "pki":
+        cmd_pki()
+    elif cmd == "serve":
+        cmd_serve()
+    else:
+        sys.exit(__doc__)

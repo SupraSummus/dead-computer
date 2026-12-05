@@ -1,0 +1,491 @@
+"""Nadzorca: przyjmuje połączenia z instancji, prowadzi rundy strażników, ocenia raporty.
+
+Wszystko, co przychodzi z instancji, jest niezaufane: ramki mają limit rozmiaru, każda
+wartość jest sprawdzana przed użyciem, a błąd formatu jest zdarzeniem, nie wyjątkiem.
+"""
+
+import asyncio
+import hmac
+import json
+import random
+import secrets
+import ssl
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "agent"))
+
+import common  # noqa: E402
+from baseline import Baseline  # noqa: E402
+from factory import Factory  # noqa: E402
+
+IO_ERRORS = (OSError, asyncio.IncompleteReadError, common.ProtocolError)
+BAD_REPORT = (KeyError, TypeError, ValueError, AttributeError, IndexError)
+
+
+class RatchetBreak(Exception):
+    pass
+
+
+class GuardLost(Exception):
+    pass
+
+
+async def read_frame(reader):
+    n = common.frame_len(await reader.readexactly(4))
+    return common.parse(await reader.readexactly(n))
+
+
+class Events:
+    """Dziennik zdarzeń: wszystko do pliku JSONL, na ekran bez powtórek."""
+
+    def __init__(self, path):
+        self.file = open(path, "a", buffering=1)
+        self.seen = {}
+        self.counts = {"INFO": 0, "WARN": 0, "ALARM": 0}
+
+    def emit(self, level, kind, dedupe=None, **fields):
+        ts = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.file.write(json.dumps({"ts": ts, "level": level, "kind": kind, **fields}, ensure_ascii=False) + "\n")
+        self.counts[level] += 1
+        if dedupe is not None:
+            self.seen[dedupe] = self.seen.get(dedupe, 0) + 1
+            if self.seen[dedupe] > 1:
+                return
+        text = " ".join("%s=%s" % kv for kv in fields.items())
+        print("%s %-5s %s %s" % (ts[11:19], level, kind, text), flush=True)
+
+
+class Guard:
+    def __init__(self, gid, view, key, pid, start, reader, writer, lifetime):
+        self.id, self.view, self.key = gid, view, key
+        self.pid, self.start = pid, start
+        self.reader, self.writer = reader, writer
+        self.seq = 0
+        self.rounds = 0
+        self.alive = True
+        self.retire_at = time.monotonic() + lifetime
+        self.reconnected = asyncio.Event()
+        self.rtask = None
+        self.task = None
+
+
+class Supervisor:
+    def __init__(self, cfg, state_dir):
+        self.cfg = cfg
+        self.state = Path(state_dir)
+        self.rng = random.SystemRandom()
+        self.events = Events(self.state / "events.jsonl")
+        self.baseline_path = str(self.state / "baseline.json")
+        self.baseline = Baseline.load(self.baseline_path)
+        self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
+        self.guards = {}
+        self.tokens = {}
+        self.retired = set()
+        self.spawner = None
+        self.spawner_pid = None
+        self.rounds = 0
+        self.counter = 0
+
+    # --- sieć -----------------------------------------------------------------------
+
+    def tls_context(self):
+        pki = self.state / "pki"
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_cert_chain(pki / "supervisor.crt", pki / "supervisor.key")
+        ctx.load_verify_locations(pki / "agent.crt")
+        return ctx
+
+    async def serve(self):
+        self.tls = self.tls_context()
+        server = await asyncio.start_server(self.on_conn, self.cfg["listen_host"], self.cfg["listen_port"])
+        mode = "pilnowanie" if self.baseline else "brak wzorca, pierwszy strażnik go zbierze"
+        self.events.emit("INFO", "nadzorca-start", port=self.cfg["listen_port"], tryb=mode)
+        ticker = asyncio.create_task(self.ticker())
+        try:
+            async with server:
+                await server.serve_forever()
+        finally:
+            ticker.cancel()
+
+    async def on_conn(self, reader, writer):
+        ip = writer.get_extra_info("peername")[0]
+        if ip not in self.cfg["agent_ips"]:
+            # port jest wystawiony na świat: obcy adres odpada jeszcze przed TLS
+            self.events.emit("WARN", "obce-polaczenie", dedupe=("ip", ip), ip=ip)
+            writer.close()
+            return
+        try:
+            await writer.start_tls(self.tls, ssl_handshake_timeout=10)
+            hello = await asyncio.wait_for(read_frame(reader), 10)
+        except (*IO_ERRORS, asyncio.TimeoutError) as e:
+            self.events.emit("WARN", "nieudane-polaczenie", ip=ip, why=type(e).__name__)
+            writer.close()
+            return
+        try:
+            kind, role = hello["t"], hello.get("role")
+            if kind == "hello" and role == "spawner":
+                await self.spawner_session(reader, writer, hello)
+            elif kind == "hello" and role == "guard":
+                await self.guard_hello(reader, writer, hello)
+            elif kind == "resume":
+                self.guard_resume(reader, writer, hello)
+            else:
+                writer.close()
+        except IO_ERRORS:
+            writer.close()
+
+    # --- agent (połączenie sterujące) -------------------------------------------------
+
+    async def spawner_session(self, reader, writer, hello):
+        pid = hello.get("pid")
+        if self.spawner is not None:
+            self.spawner.close()
+        if self.spawner_pid is not None and pid != self.spawner_pid and self.guards:
+            # nowy proces agenta: strażnicy poprzedniego nie żyją, ich ciągłość przepadła
+            self.events.emit("ALARM", "agent-zrestartowany", was=self.spawner_pid, now=pid, guards=len(self.guards))
+            for g in list(self.guards.values()):
+                g.task.cancel()
+        self.spawner, self.spawner_pid = writer, pid
+        self.events.emit("INFO", "agent-polaczony", pid=pid)
+        self.fill()
+        try:
+            while True:
+                msg = await asyncio.wait_for(read_frame(reader), 45)
+                if msg["t"] == "exit":
+                    self.guard_exited(msg.get("pid"), msg.get("code"))
+        except (*IO_ERRORS, asyncio.TimeoutError):
+            pass
+        finally:
+            if self.spawner is writer:
+                self.spawner = None
+                self.events.emit("ALARM", "agent-rozlaczony", pid=pid)
+            writer.close()
+
+    def guard_exited(self, pid, code):
+        if pid in self.retired:
+            self.retired.discard(pid)
+            return
+        for g in list(self.guards.values()):
+            if g.pid == pid and g.alive:
+                self.events.emit("ALARM", "straznik-padl", guard=g.id, pid=pid, code=code)
+                g.task.cancel()
+                return
+        self.events.emit("INFO", "proces-straznika-zakonczony", pid=pid, code=code)
+
+    def fill(self):
+        """Dopełnia populację strażników do zadanej liczby."""
+        if self.spawner is None:
+            return
+        target = self.cfg["guards"] if self.baseline else 1
+        have = sum(1 for g in self.guards.values() if g.alive) + len(self.tokens)
+        for _ in range(target - have):
+            token = secrets.token_hex(16)
+            self.tokens[token] = time.monotonic() + 30
+            try:
+                self.spawner.write(common.pack({"t": "spawn", "token": token}))
+            except OSError:
+                return
+
+    async def ticker(self):
+        n = 0
+        while True:
+            await asyncio.sleep(10)
+            n += 1
+            now = time.monotonic()
+            for token, expires in list(self.tokens.items()):
+                if now > expires:
+                    del self.tokens[token]
+                    self.events.emit("WARN", "straznik-nie-wstal")
+            if self.spawner is not None:
+                try:
+                    self.spawner.write(common.pack({"t": "ping"}))
+                except OSError:
+                    pass
+            self.fill()
+            if n % 6 == 0:
+                self.status()
+
+    def status(self):
+        guards = " ".join("%s/%s:%d" % (g.id, g.view, g.rounds) for g in self.guards.values())
+        cover = ""
+        if self.factory:
+            d = self.factory.files
+            cover = " pliki=%d%% przejścia=%d" % (100 * d.progress(), max(d.passes, 0))
+            if d.last_pass_secs:
+                cover += " ostatnie=%ds" % d.last_pass_secs
+        c = self.events.counts
+        print(
+            "--- strażnicy: %s | rundy=%d%s | WARN=%d ALARM=%d"
+            % (guards or "brak", self.rounds, cover, c["WARN"], c["ALARM"]),
+            flush=True,
+        )
+
+    # --- strażnicy --------------------------------------------------------------------
+
+    async def guard_hello(self, reader, writer, hello):
+        token, pid, start = hello.get("token"), hello.get("pid"), hello.get("start")
+        if not isinstance(token, str) or self.tokens.pop(token, None) is None:
+            self.events.emit("WARN", "straznik-bez-zetonu")
+            writer.close()
+            return
+        if not isinstance(pid, int) or not isinstance(start, int):
+            writer.close()
+            return
+        self.counter += 1
+        view = self.factory.view() if self.factory else "vfs"
+        lifetime = self.factory.lifetime() if self.factory else self.rng.uniform(*self.cfg["guard_lifetime"])
+        key = secrets.token_bytes(32)
+        g = Guard("g%d" % self.counter, view, key, pid, start, reader, writer, lifetime)
+        self.guards[g.id] = g
+        writer.write(common.pack({"t": "init", "guard_id": g.id, "k0": key.hex()}))
+        await writer.drain()
+        self.events.emit("INFO", "straznik-start", guard=g.id, view=view, pid=pid, zycie="%ds" % lifetime)
+        g.task = asyncio.create_task(self.guard_life(g))
+
+    def guard_resume(self, reader, writer, hello):
+        g = self.guards.get(hello.get("guard_id"))
+        if g is None or not g.alive:
+            # zwykle strażnik sprzed restartu nadzorcy: jego klucza już nie znamy
+            self.events.emit("WARN", "wznowienie-nieznanego-straznika", guard=str(hello.get("guard_id"))[:16])
+            writer.write(common.pack({"t": "unknown"}))
+            writer.close()
+            return
+        self.drop_stream(g)
+        g.reader, g.writer = reader, writer
+        g.reconnected.set()
+
+    def drop_stream(self, g):
+        if g.rtask is not None:
+            g.rtask.cancel()
+            g.rtask = None
+        if g.writer is not None:
+            g.writer.close()
+        g.reader = g.writer = None
+
+    async def guard_life(self, g):
+        try:
+            if self.baseline is None:
+                await self.enroll(g)
+            while True:
+                if time.monotonic() >= g.retire_at:
+                    self.retired.add(g.pid)
+                    if g.writer is not None:
+                        g.writer.write(common.pack({"t": "retire"}))
+                        await g.writer.drain()
+                    self.events.emit("INFO", "straznik-emerytura", guard=g.id, rundy=g.rounds)
+                    return
+                peers = [o for o in self.guards.values() if o is not g and o.alive]
+                tasks = self.factory.tasks(g, peers)
+                results = await self.round(g, tasks, self.cfg["round_timeout"])
+                self.evaluate(g, tasks, results)
+                await asyncio.sleep(self.rng.uniform(*self.cfg["round_interval"]))
+        except RatchetBreak as e:
+            self.events.emit("ALARM", "zapadka-peknieta", guard=g.id, seq=g.seq, why=str(e))
+        except GuardLost:
+            self.events.emit("ALARM", "straznik-utracony", guard=g.id, seq=g.seq)
+        except BAD_REPORT as e:
+            self.events.emit("ALARM", "raport-nieczytelny", guard=g.id, why=type(e).__name__)
+        except IO_ERRORS:
+            pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            g.alive = False
+            self.drop_stream(g)
+            self.guards.pop(g.id, None)
+            self.fill()
+
+    async def round(self, g, tasks, timeout):
+        """Jeden obrót zapadki: zadania, podpisany raport, nowy klucz."""
+        rnd = {"t": "round", "seq": g.seq + 1, "nonce": secrets.token_hex(16), "tasks": tasks}
+        msg = await self.exchange(g, rnd, timeout)
+        body, sig = msg.get("body"), msg.get("mac")
+        if not isinstance(body, str) or not isinstance(sig, str):
+            raise RatchetBreak("zły format raportu")
+        raw = body.encode()
+        if not hmac.compare_digest(common.mac(g.key, raw).encode(), sig.encode()):
+            raise RatchetBreak("zły podpis raportu")
+        try:
+            rep = json.loads(body)
+        except (ValueError, RecursionError):
+            raise RatchetBreak("raport nie jest JSON-em")
+        if not isinstance(rep, dict) or rep.get("seq") != rnd["seq"] or rep.get("nonce") != rnd["nonce"]:
+            raise RatchetBreak("raport nie odpowiada rundzie")
+        results = rep.get("results")
+        if not isinstance(results, list) or len(results) != len(tasks):
+            raise RatchetBreak("raport nie odpowiada zadaniom")
+        g.key = common.advance(g.key, raw)
+        g.seq += 1
+        g.rounds += 1
+        self.rounds += 1
+        return results
+
+    async def exchange(self, g, rnd, timeout):
+        """Wysyła rundę i czeka na raport, także przez zerwanie i wznowienie połączenia.
+
+        Po `timeout` sekundach bez raportu podnosi alarm ciszy, ale czeka dalej: raport
+        z dobrym podpisem po przerwie dowodzi, że to wciąż ten sam strażnik.
+        """
+        frame = common.pack(rnd)
+        t0 = time.monotonic()
+        alarm_at, lost_at = t0 + timeout, t0 + max(timeout, self.cfg["give_up"])
+        silent, sent_to = False, None
+        while True:
+            now = time.monotonic()
+            if now >= lost_at:
+                raise GuardLost()
+            if not silent and now >= alarm_at:
+                silent = True
+                self.events.emit("ALARM", "cisza", guard=g.id, seq=rnd["seq"], po="%ds" % timeout)
+            limit = (lost_at if silent else alarm_at) - now
+            cur = g.writer
+            if cur is None:
+                try:
+                    await asyncio.wait_for(g.reconnected.wait(), limit)
+                except asyncio.TimeoutError:
+                    pass
+                g.reconnected.clear()
+                continue
+            try:
+                if sent_to is not cur:
+                    cur.write(frame)
+                    await cur.drain()
+                    sent_to = cur
+                rt = g.rtask
+                if rt is None:
+                    rt = g.rtask = asyncio.ensure_future(read_frame(g.reader))
+                done, _ = await asyncio.wait({rt}, timeout=limit)
+                if not done:
+                    continue
+                if g.rtask is rt:
+                    g.rtask = None
+                if rt.cancelled():
+                    continue
+                msg = rt.result()
+            except IO_ERRORS as e:
+                if g.writer is cur:
+                    self.drop_stream(g)
+                    self.events.emit("WARN", "zerwane-polaczenie", guard=g.id, why=type(e).__name__)
+                continue
+            if msg["t"] != "report":
+                raise RatchetBreak("nieoczekiwana wiadomość")
+            if silent:
+                self.events.emit("WARN", "wznowienie-po-ciszy", guard=g.id, przerwa="%ds" % (time.monotonic() - t0))
+            return msg
+
+    # --- zbieranie wzorca ---------------------------------------------------------------
+
+    async def enroll(self, g):
+        """Pierwszy strażnik zbiera wzorzec tymi samymi zadaniami, których potem pilnuje."""
+        cfg, timeout = self.cfg, self.cfg["enroll_timeout"]
+        self.events.emit("INFO", "wzorzec-start", guard=g.id, roots=",".join(cfg["roots"]))
+        b = Baseline()
+        b.roots = list(cfg["roots"])
+        queue = list(cfg["roots"])
+        while queue:
+            batch, queue = queue[:40], queue[40:]
+            (res,) = await self.round(g, [{"op": "ls", "dirs": batch}], timeout)
+            for d, r in zip(batch, res["r"]):
+                if "e" not in r:
+                    self.events.emit("WARN", "wzorzec-pominiety-katalog", path=d, why=str(r.get("err")))
+                    continue
+                queue.extend(b.add_dir(d, r["e"]))
+        files = b.regular_files()
+        i = 0
+        while i < len(files):
+            batch, size = [], 0
+            while i < len(files) and len(batch) < 150 and size < 96 * 1024 * 1024:
+                batch.append(files[i])
+                size += b.entries[files[i]]["s"]
+                i += 1
+            (res,) = await self.round(g, [{"op": "hash", "paths": batch, "via": "vfs"}], timeout)
+            for p, r in zip(batch, res["r"]):
+                if isinstance(r.get("sha"), str):
+                    b.set_hash(p, r["sha"])
+                else:
+                    self.events.emit("WARN", "wzorzec-plik-bez-hasha", path=p, why=str(r.get("err")))
+        socks, mods = await self.round(g, [{"op": "socks"}, {"op": "mods"}], timeout)
+        b.socks, b.mods = socks["l"], mods["m"]
+        b._index()
+        b.save(self.baseline_path)
+        self.baseline = b
+        self.factory = Factory(cfg, b, self.rng)
+        self.events.emit(
+            "INFO", "wzorzec-gotowy", pliki=len(files), katalogi=len(b.dirs()), nasluchy=len(b.socks), moduly=len(b.mods)
+        )
+        self.fill()
+
+    # --- ocena raportów -----------------------------------------------------------------
+
+    def evaluate(self, g, tasks, results):
+        for task, res in zip(tasks, results):
+            try:
+                devs = self.check(g, task, res)
+            except BAD_REPORT:
+                devs = [("ALARM", "raport-nieczytelny", {"what": task["op"]})]
+            for level, kind, fields in devs:
+                ident = fields.get("path") or fields.get("what")
+                self.events.emit(level, kind, dedupe=(kind, ident, fields.get("via")), guard=g.id, **fields)
+
+    def check(self, g, task, res):
+        b, op = self.baseline, task["op"]
+        if not isinstance(res, dict):
+            raise TypeError("wynik nie jest obiektem")
+        if "err" in res and op != "hash":
+            return [("ALARM", "zadanie-odrzucone", {"what": "%s: %s" % (op, res["err"])})]
+        if op == "hash":
+            out = []
+            for path, r in zip(task["paths"], res["r"]):
+                out += b.check_hash(path, r, task["via"])
+            return out
+        if op == "ls":
+            out = []
+            for d, r in zip(task["dirs"], res["r"]):
+                out += b.check_ls(d, r)
+            return out
+        if op == "procs":
+            return b.check_procs(res["p"])
+        if op == "socks":
+            return b.check_socks(res["l"])
+        if op == "mods":
+            return b.check_mods(res["m"])
+        if op == "self":
+            return self.check_self(g, res)
+        if op == "peer":
+            return self.check_peers(task["ids"], res["r"])
+        return []
+
+    def check_self(self, g, res):
+        out = []
+        if res["pid"] != g.pid or res["start"] != g.start:
+            out.append(("ALARM", "straznik-inna-tozsamosc", {"what": g.id}))
+        if res["tracer"] != 0:
+            out.append(("ALARM", "straznik-sledzony", {"what": g.id, "tracer": res["tracer"]}))
+        for name, sha in res["code"].items():
+            e = self.baseline.entries.get(self.cfg["agent_dir"] + "/" + name)
+            if e is None or e.get("h") != sha:
+                out.append(("ALARM", "kod-straznika-zmieniony", {"path": self.cfg["agent_dir"] + "/" + name}))
+        return out
+
+    def check_peers(self, ids, results):
+        """Strażnicy pilnują siebie nawzajem: co jeden widzi o drugim, a co nadzorca wie."""
+        out = []
+        for gid, r in zip(ids, results):
+            o = self.guards.get(gid)
+            if o is None or not o.alive:
+                continue  # zdążył przejść na emeryturę
+            if not r["alive"]:
+                out.append(("ALARM", "straznik-martwy", {"what": gid, "pid": o.pid}))
+            elif r["start"] != o.start:
+                out.append(("ALARM", "straznik-podmieniony", {"what": gid, "pid": o.pid}))
+            elif r["tracer"] != 0:
+                out.append(("ALARM", "straznik-sledzony", {"what": gid, "tracer": r["tracer"]}))
+            elif r["state"] in ("T", "t", "Z"):
+                out.append(("ALARM", "straznik-zatrzymany", {"what": gid, "pid": o.pid, "state": r["state"]}))
+        return out

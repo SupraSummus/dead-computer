@@ -1,0 +1,9 @@
+{
+  "listen_port": 23799,
+  "agent_ips": ["203.0.113.10"],
+  "public_host": "198.51.100.20",
+  "ssh_target": "debian@203.0.113.10",
+  "ssh_key": ".ssh/claude_ovh_vps",
+  "ssh_known_hosts": ".ssh/known_hosts",
+  "guards": 4
+}
