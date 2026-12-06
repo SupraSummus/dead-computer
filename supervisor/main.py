@@ -5,6 +5,9 @@
     ./deploy.sh                         # agent na instancję
     python3 supervisor/main.py serve    # nasłuch; bez wzorca najpierw go zbiera
 
+Wymagania wobec instancji: Linux 5.6 lub nowszy (openat2) i Python 3. Reszta jest
+ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`.
+
 Ustawienia są w config.json (wzór: config.example.json). Wzorzec, klucze i dziennik
 zdarzeń leżą w state/. Nowy wzorzec: usuń state/baseline.json i uruchom serve.
 """
@@ -52,6 +55,14 @@ DEFAULTS = {
     "argv_free": ["/usr/sbin/sshd"],
     # dozwolone połączenia wychodzące poza nadzorcą: [protokół, adres albo "*", port]
     "allow_out": [],
+    # Drogi odczytu treści pliku, z których losuje fabryka. "raw" czyta prosto z urządzenia
+    # przez debugfs, więc działa tylko na ext2/3/4: na innym systemie plików trzeba ją wyłączyć.
+    "views": ["vfs", "direct", "raw"],
+    # Lista pomiarów IMA: jądro zapisuje hash każdego pliku w chwili, gdy staje się kodem.
+    # Włączone oznacza, że instancja ma IMA z polityką z agent/ima-policy; jej brak to alarm.
+    "ima": False,
+    # wzorce ścieżek z listy pomiarów, których nadzorca nie ocenia
+    "ima_ignore": [],
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
     "guards": 4,
     "round_interval": [2, 6],

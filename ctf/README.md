@@ -163,7 +163,25 @@ Przegląd od strony obrony dołożył sprawdzenia, których te cztery luki nie o
 | `binfmt_misc`, skażenie jądra, `uevent_helper` | są w pilnowanym stanie jądra |
 | Plik, który sam coś uruchamia, żył krócej niż przejście katalogów | katalogi takie jak `/etc/cron.d` są oglądane w każdej rundzie z listowaniem |
 
+Po analizie od strony atakującego zmieniła się budowa, a nie lista sprawdzeń:
+
+| Klasa ataku | Zmiana |
+|---|---|
+| Podmiana kodu strażnika, interpretera albo bibliotek przed narodzinami nowego strażnika | Strażnik rodzi się ze strażnika: tylko pierwszy w linii powstaje z dysku, a `linia-przerwana` zgłasza każdy kolejny taki początek |
+| Przejęcie strumienia strażnika samym certyfikatem z dysku, podgląd zadań rundy | Nowe połączenie wymaga dowodu znajomości klucza: `falszywy-dowod` |
+| Montowanie albo FUSE na pilnowanej ścieżce lub na `/proc` | Odczyt względem uchwytów, bez przechodzenia przez montowania: taki odczyt kończy się błędem `EXDEV` |
+| Kod uruchomiony między próbkami: krótki proces, plik podmieniony na czas odczytu | Lista pomiarów IMA: wpis powstaje w jądrze w chwili użycia pliku (`ima-nieznany-kod`, `ima-zmieniony-kod`) |
+
 To, co po łatkach i przeglądzie zostaje otwarte:
+
+- kod bez pliku: `python3 -c`, skrypt ze standardowego wejścia, pętla w powłoce; lista
+  pomiarów go nie widzi, bo interpreter jest znany,
+- proces, którego wątek główny się zakończył, nie ma `/proc/PID/exe` i jest pomijany jak
+  wątek jądra,
+- biblioteki zmapowane przez strażnika leżą na dysku: zapis do nich w miejscu zmienia
+  działający kod, dopóki strażnik jest programem w Pythonie,
+- przerwa między zamknięciem systemu a startem agenta: nikt wtedy nie pilnuje, a pierwszy
+  strażnik nowej linii powstaje z dysku,
 
 - katalogi z `exclude` są dla nadzorcy niewidoczne; plik stamtąd wymaga czegoś, co go
   uruchomi, a to już leży w pilnowanych miejscach,

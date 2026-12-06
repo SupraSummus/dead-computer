@@ -77,6 +77,16 @@ def advance(key, body):
     return hmac.new(key, b"ratchet" + hashlib.sha256(body).digest(), hashlib.sha256).digest()
 
 
+def derive(key, label):
+    """Klucz pochodny: do dowodu tożsamości strażnika i dla jego potomka."""
+    return hmac.new(key, b"derive:" + label, hashlib.sha256).digest()
+
+
+def proof(auth, kind, nonce, extra):
+    """Dowód, że po drugiej stronie jest strażnik znający klucz, a nie ktoś z samym certyfikatem."""
+    return mac(auth, canonical({"t": kind, "nonce": nonce, **extra}).encode())
+
+
 # --- strona agenta ------------------------------------------------------------------
 
 
@@ -89,13 +99,22 @@ def load_config():
     return cfg
 
 
-def connect(cfg, timeout=120):
-    """Połączenie do nadzorcy. Ufamy wyłącznie jego przypiętemu certyfikatowi."""
+def context(cfg):
+    """Ustawienia TLS. Ufamy wyłącznie przypiętemu certyfikatowi nadzorcy.
+
+    Strażnik buduje je raz, przy narodzinach linii, i potem dziedziczy: pliki certyfikatów
+    nie są czytane ponownie, więc ich podmiana na dysku niczego nie zmienia.
+    """
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.check_hostname = False
     ctx.load_verify_locations(cfg["ca"])
     ctx.load_cert_chain(cfg["cert"], cfg["key"])
+    return ctx
+
+
+def connect(cfg, timeout=120, ctx=None):
+    ctx = ctx or context(cfg)
     raw = socket.create_connection((cfg["host"], cfg["port"]), timeout=15)
     raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     sock = ctx.wrap_socket(raw)

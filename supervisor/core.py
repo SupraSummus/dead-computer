@@ -60,9 +60,11 @@ class Events:
 
 
 class Guard:
-    def __init__(self, gid, view, key, pid, start, reader, writer, lifetime):
+    def __init__(self, gid, view, key, pid, start, parent, reader, writer, lifetime):
         self.id, self.view, self.key = gid, view, key
+        self.auth = common.derive(key, b"auth")  # dowód tożsamości przy nowym połączeniu
         self.pid, self.start = pid, start
+        self.parent = parent  # pid rodzica: agent albo strażnik, z którego się urodził
         self.reader, self.writer = reader, writer
         self.seq = 0
         self.rounds = 0
@@ -85,6 +87,8 @@ class Supervisor:
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
         self.guards = {}
         self.tokens = {}
+        self.births = {}  # zapowiedziane narodziny: id potomka -> klucz, rodzic, termin
+        self.lines = 0  # ile razy ten agent zaczynał linię strażników od zera
         self.retired = {}  # pid strażnika na emeryturze -> do kiedy jego proces może jeszcze żyć
         self.proc_ids = None  # (pid, start) procesów ze wzorca widzianych od startu agenta
         self.spawner = None
@@ -136,8 +140,8 @@ class Supervisor:
                 await self.spawner_session(reader, writer, hello)
             elif kind == "hello" and role == "guard":
                 await self.guard_hello(reader, writer, hello)
-            elif kind == "resume":
-                self.guard_resume(reader, writer, hello)
+            elif kind in ("resume", "born"):
+                await self.guard_prove(reader, writer, hello)
             else:
                 writer.close()
         except IO_ERRORS:
@@ -157,6 +161,9 @@ class Supervisor:
             # nowy proces agenta: strażnicy poprzedniego nie żyją, ich ciągłość przepadła
             self.events.emit("ALARM", "agent-zrestartowany", was=self.spawner_pid, now=pid, guards=len(self.guards))
             self.proc_ids = None
+            self.lines = 0
+            if self.factory:
+                self.factory.ima_seen = 0  # po restarcie instancji lista pomiarów zaczyna się od nowa
             for g in list(self.guards.values()):
                 g.task.cancel()
         self.spawner, self.spawner_pid, self.spawner_ident = writer, pid, ident
@@ -185,19 +192,47 @@ class Supervisor:
                 return
         self.events.emit("INFO", "proces-straznika-zakonczony", pid=pid, code=code)
 
+    def alive(self):
+        return [g for g in self.guards.values() if g.alive]
+
     def fill(self):
-        """Dopełnia populację strażników do zadanej liczby."""
-        if self.spawner is None:
+        """Zaczyna linię strażników, gdy żadnego nie ma. Dalej linia rozmnaża się sama.
+
+        Pierwszy strażnik powstaje z plików instancji, więc każdy początek linii poza
+        startem agenta jest alarmem: ciągłość została zerwana i zaczyna się od nowa.
+        """
+        if self.spawner is None or self.alive() or self.tokens or self.births:
             return
-        target = self.cfg["guards"] if self.baseline else 1
-        have = sum(1 for g in self.guards.values() if g.alive) + len(self.tokens)
-        for _ in range(target - have):
-            token = secrets.token_hex(16)
-            self.tokens[token] = time.monotonic() + 30
-            try:
-                self.spawner.write(common.pack({"t": "spawn", "token": token}))
-            except OSError:
-                return
+        if self.lines and self.baseline:
+            self.events.emit("ALARM", "linia-przerwana", was=self.lines)
+        self.lines += 1
+        token = secrets.token_hex(16)
+        self.tokens[token] = time.monotonic() + 30
+        try:
+            self.spawner.write(common.pack({"t": "spawn", "token": token}))
+        except OSError:
+            pass
+
+    def want_birth(self, g):
+        """Czy strażnik ma w tej rundzie urodzić potomka. Gdy ktoś czeka na emeryturę,
+        populacja rośnie o jednego ponad stan, żeby następca był gotowy przed odejściem."""
+        if self.baseline is None:
+            return False
+        now = time.monotonic()
+        alive = self.alive()
+        due = any(now >= o.retire_at for o in alive)
+        return len(alive) + len(self.births) < self.cfg["guards"] + (1 if due else 0)
+
+    def announce_birth(self, g):
+        """Zadanie narodzin. Klucz potomka wynika z klucza rodzica w tej rundzie, więc zna go
+        tylko rodzic i nadzorca: nie przechodzi przez sieć ani przez dysk."""
+        self.counter += 1
+        gid, salt = "g%d" % self.counter, secrets.token_hex(16)
+        self.births[gid] = {
+            "key": common.derive(g.key, b"child" + bytes.fromhex(salt)), "parent": g, "pid": None,
+            "expires": time.monotonic() + self.cfg["round_timeout"] + 30,
+        }
+        return {"op": "fork", "id": gid, "salt": salt}
 
     async def ticker(self):
         n = 0
@@ -209,6 +244,10 @@ class Supervisor:
                 if now > expires:
                     del self.tokens[token]
                     self.events.emit("WARN", "straznik-nie-wstal")
+            for gid, b in list(self.births.items()):
+                if now > b["expires"]:
+                    del self.births[gid]
+                    self.events.emit("WARN", "narodziny-nieudane", guard=gid, parent=b["parent"].id)
             if self.spawner is not None:
                 try:
                     self.spawner.write(common.pack({"t": "ping"}))
@@ -250,27 +289,67 @@ class Supervisor:
             writer.close()
             return
         self.counter += 1
+        key = secrets.token_bytes(32)
+        gid = "g%d" % self.counter
+        writer.write(common.pack({"t": "init", "guard_id": gid, "k0": key.hex()}))
+        await writer.drain()
+        self.admit(gid, key, pid, start, self.spawner_pid, reader, writer, "agent")
+
+    def admit(self, gid, key, pid, start, parent, reader, writer, origin):
         view = self.factory.view() if self.factory else "vfs"
         lifetime = self.factory.lifetime() if self.factory else self.rng.uniform(*self.cfg["guard_lifetime"])
-        key = secrets.token_bytes(32)
-        g = Guard("g%d" % self.counter, view, key, pid, start, reader, writer, lifetime)
+        g = Guard(gid, view, key, pid, start, parent, reader, writer, lifetime)
         self.guards[g.id] = g
-        writer.write(common.pack({"t": "init", "guard_id": g.id, "k0": key.hex()}))
-        await writer.drain()
-        self.events.emit("INFO", "straznik-start", guard=g.id, view=view, pid=pid, zycie="%ds" % lifetime)
+        self.events.emit("INFO", "straznik-start", guard=g.id, view=view, pid=pid, z=origin, zycie="%ds" % lifetime)
         g.task = asyncio.create_task(self.guard_life(g))
 
-    def guard_resume(self, reader, writer, hello):
-        g = self.guards.get(hello.get("guard_id"))
-        if g is None or not g.alive:
+    async def guard_prove(self, reader, writer, hello):
+        """Wznowienie połączenia albo zgłoszenie się nowo narodzonego strażnika.
+
+        Sam certyfikat instancji tu nie wystarcza, bo root może go przeczytać z dysku.
+        Trzeba odpowiedzieć na świeżą liczbę kluczem, który istnieje tylko w pamięci strażnika.
+        """
+        kind, gid = hello["t"], hello.get("guard_id")
+        g = self.guards.get(gid) if kind == "resume" else None
+        b = self.births.get(gid) if kind == "born" and isinstance(gid, str) else None
+        if (g is None or not g.alive) and b is None:
             # zwykle strażnik sprzed restartu nadzorcy: jego klucza już nie znamy
-            self.events.emit("WARN", "wznowienie-nieznanego-straznika", guard=str(hello.get("guard_id"))[:16])
+            self.events.emit("WARN", "wznowienie-nieznanego-straznika", guard=str(gid)[:16])
             writer.write(common.pack({"t": "unknown"}))
             writer.close()
             return
-        self.drop_stream(g)
-        g.reader, g.writer = reader, writer
-        g.reconnected.set()
+        auth = g.auth if g else common.derive(b["key"], b"auth")
+        nonce = secrets.token_hex(16)
+        writer.write(common.pack({"t": "challenge", "nonce": nonce}))
+        try:
+            await writer.drain()
+            msg = await asyncio.wait_for(read_frame(reader), 10)
+        except (*IO_ERRORS, asyncio.TimeoutError):
+            writer.close()
+            return
+        pid, start, sig = msg.get("pid"), msg.get("start"), msg.get("mac")
+        extra = {"pid": pid, "start": start} if b else {}
+        if not isinstance(sig, str) or not hmac.compare_digest(common.proof(auth, kind, nonce, extra).encode(), sig.encode()):
+            self.events.emit("ALARM", "falszywy-dowod", what=kind, guard=str(gid)[:16])
+            writer.close()
+            return
+        if g:
+            if not g.alive:
+                writer.close()
+                return
+            self.drop_stream(g)
+            g.reader, g.writer = reader, writer
+            g.reconnected.set()
+            return
+        if self.births.pop(gid, None) is None or not isinstance(pid, int) or not isinstance(start, int):
+            writer.close()
+            return
+        if b["pid"] not in (None, pid) or any(o.pid == pid for o in self.guards.values()):
+            # rodzic widział innego potomka niż ten, który się zgłasza
+            self.events.emit("ALARM", "straznik-podmieniony", what=gid, pid=pid)
+            writer.close()
+            return
+        self.admit(gid, b["key"], pid, start, b["parent"].pid, reader, writer, b["parent"].id)
 
     def drop_stream(self, g):
         if g.rtask is not None:
@@ -285,7 +364,8 @@ class Supervisor:
             if self.baseline is None:
                 await self.enroll(g)
             while True:
-                if time.monotonic() >= g.retire_at:
+                # Odchodzi dopiero wtedy, gdy następca już pilnuje: linia nie może wygasnąć.
+                if time.monotonic() >= g.retire_at and len(self.alive()) > self.cfg["guards"]:
                     self.retired[g.pid] = time.monotonic() + 120
                     if g.writer is not None:
                         g.writer.write(common.pack({"t": "retire"}))
@@ -294,6 +374,8 @@ class Supervisor:
                     return
                 peers = [o for o in self.guards.values() if o is not g and o.alive]
                 tasks = self.factory.tasks(g, peers)
+                if self.want_birth(g):
+                    tasks.append(self.announce_birth(g))
                 asked = time.monotonic()
                 results = await self.round(g, tasks, self.cfg["round_timeout"])
                 self.evaluate(g, tasks, results, asked)
@@ -489,6 +571,10 @@ class Supervisor:
             return b.check_mods(res["m"])
         if op == "self":
             return self.check_self(g, res)
+        if op == "fork":
+            return self.check_birth(g, task, res)
+        if op == "ima":
+            return self.check_ima(task, res)
         if op == "peer":
             return self.check_peers(task["ids"], res["r"])
         return []
@@ -509,7 +595,8 @@ class Supervisor:
             if not o.alive or o.since > asked:
                 continue
             p = by_pid.get(o.pid)
-            if p is None or p["start"] != o.start or not self.is_guard(p) or p["ppid"] != self.spawner_pid:
+            # rodzicem jest ten, z kogo strażnik się urodził, a po jego odejściu proces numer 1
+            if p is None or p["start"] != o.start or not self.is_guard(p) or p["ppid"] not in (o.parent, 1):
                 out.append(("ALARM", "straznik-bez-procesu", {"what": o.id, "pid": o.pid}))
         return out
 
@@ -527,6 +614,35 @@ class Supervisor:
                 self.proc_ids.add(key)
                 out.append(("ALARM", "proces-zrestartowany", {"path": p["exe"], "what": p["argv"][:200], "pid": p["pid"]}))
         return out
+
+    def check_birth(self, g, task, res):
+        """Rodzic podaje pid potomka. Potomek zgłasza się sam i musi podać ten sam."""
+        pid = res["pid"]
+        if not isinstance(pid, int):
+            raise TypeError("zły pid potomka")
+        b = self.births.get(task["id"])
+        if b is not None:
+            b["pid"] = pid
+            return []
+        o = self.guards.get(task["id"])
+        if o is not None and o.pid != pid:
+            return [("ALARM", "straznik-podmieniony", {"what": o.id, "pid": o.pid})]
+        return []
+
+    def check_ima(self, task, res):
+        """Lista pomiarów jądra tylko rośnie. Kilku strażników czyta ją na zmianę, więc
+        liczy się raport, który zaczyna dokładnie tam, gdzie skończył poprzedni."""
+        f = self.factory
+        n, entries = res["n"], res["e"]
+        if not isinstance(n, int) or not isinstance(entries, list):
+            raise TypeError("zła lista pomiarów")
+        if n < f.ima_seen:
+            f.ima_seen = 0
+            return [("ALARM", "ima-lista-cofnieta", {"what": "było %d, jest %d" % (task["skip"], n)})]
+        if task["skip"] != f.ima_seen:
+            return []
+        f.ima_seen += len(entries)
+        return self.baseline.check_ima(entries, self.cfg["ima_ignore"])
 
     def check_self(self, g, res):
         out = []

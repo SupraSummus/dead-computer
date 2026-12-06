@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Agent: trzyma połączenie sterujące z nadzorcą i na jego zlecenie uruchamia strażników.
+"""Agent: trzyma połączenie sterujące z nadzorcą i na jego zlecenie zaczyna linię strażników.
 
-Nie zna kluczy strażników ani ich zadań. Dostaje tylko jednorazowy żeton, który
-przekazuje nowemu procesowi, a ten sam ustala resztę z nadzorcą.
+Uruchamia tylko pierwszego strażnika linii, z plików na dysku. Następni rodzą się już ze
+strażników, bez udziału agenta. Agent nie zna kluczy strażników ani ich zadań: dostaje
+jednorazowy żeton, który przekazuje nowemu procesowi, a ten sam ustala resztę z nadzorcą.
 """
 
 import os

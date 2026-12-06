@@ -1,14 +1,12 @@
 """Fabryka strażników: z kilku klocków i losowości składa strażników i ich rundy.
 
 Strażnik różni się drogą obserwacji (view), długością życia i tym, co dostaje do
-sprawdzenia. Losowanie odbywa się u nadzorcy, runda po rundzie, więc instancja nie zna
+sprawdzenia. Kod strażnika jest dziedziczony w linii, fabryka składa tylko parametry. Losowanie odbywa się u nadzorcy, runda po rundzie, więc instancja nie zna
 z góry ani kolejności plików, ani chwili sprawdzenia.
 """
 
 import re
 import time
-
-VIEWS = ("vfs", "direct", "raw")
 
 # pliki sprawdzane częściej niż wynika to z talii
 HOT = re.compile(
@@ -64,9 +62,10 @@ class Factory:
         self.dirs = Deck(baseline.dirs(), rng)
         self.hot = [p for p in files if HOT.search(p)]
         self.hot_dirs = [d for d in baseline.dirs() if HOT_DIRS.search(d)]
+        self.ima_seen = 0  # ile wpisów listy pomiarów jądra nadzorca już ocenił
 
     def view(self):
-        return self.rng.choice(VIEWS)
+        return self.rng.choice(self.cfg["views"])
 
     def lifetime(self):
         return self.rng.uniform(*self.cfg["guard_lifetime"])
@@ -91,6 +90,8 @@ class Factory:
             tasks.append({"op": "mods"})
         if rng.random() < 0.1:
             tasks.append({"op": "kern"})
+        if cfg["ima"] and rng.random() < 0.5:
+            tasks.append({"op": "ima", "skip": self.ima_seen, "max": 2000})
         if peers and rng.random() < 0.6:
             chosen = rng.sample(peers, min(2, len(peers)))
             tasks.append({"op": "peer", "targets": [{"pid": p.pid} for p in chosen], "ids": [p.id for p in chosen]})

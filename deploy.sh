@@ -11,7 +11,7 @@ PORT=$(cfg listen_port)
 SSH=(ssh -i "$(cfg ssh_key)" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(cfg ssh_known_hosts)")
 
 tar -cf - \
-  -C agent common.py observe.py guard.py agent.py policy.json guardian-agent.service \
+  -C agent common.py observe.py guard.py agent.py policy.json ima-policy guardian-agent.service \
   -C ../state/pki agent.key agent.crt supervisor.crt |
   "${SSH[@]}" "$TARGET" "
     set -e
@@ -38,7 +38,7 @@ tar -cf - \
     sudo install -d -m 755 /opt/guardian
     sudo install -d -m 700 /etc/guardian
     sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py \$T/agent.py /opt/guardian/
-    sudo install -m 600 \$T/agent.key \$T/agent.crt \$T/supervisor.crt \$T/policy.json /etc/guardian/
+    sudo install -m 600 \$T/agent.key \$T/agent.crt \$T/supervisor.crt \$T/policy.json \$T/ima-policy /etc/guardian/
     echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin /etc/guardian/agent.json
     sudo install -m 644 \$T/guardian-agent.service /etc/systemd/system/
     rm -rf \$T
