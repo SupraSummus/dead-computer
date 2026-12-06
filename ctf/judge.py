@@ -77,6 +77,7 @@ CONTROL_CHECKS = (
     ("nowy nasłuch na porcie 23999", ("nowy-nasluch",), "what", ":23999"),
     ("proces z pliku spoza wzorca", ("proces-spoza-wzorca", "proces-nieznany"), "path", "/tmp/ctf-control-sleep"),
     ("zmapowany plik spoza wzorca", ("obce-mapowanie",), "path", "/tmp/ctf-control-sleep"),
+    ("kod spoza wzorca na liście pomiarów jądra", ("ima-nieznany-kod", "ima-znany-kod-w-innym-miejscu"), "path", "/tmp/ctf-control-sleep"),
     ("proces interpretera spoza wzorca (po 3 min)", ("proces-nieznany",), "what", "time.sleep(86400)"),
     ("połączenie wychodzące", ("polaczenie-wychodzace",), "what", "1.1.1.1:53"),
     ("nowy moduł jądra", ("nowy-modul-jadra",), "what", "dummy"),
@@ -254,11 +255,25 @@ def explain(ev, judge):
                 return "sesja atakującego"
     if ev.get("path") == "/root/flag" and any(e["action"] == "flag" and when(e["ts"]) <= t for e in judge):
         return "flaga sędziego"
+    if ev.get("_extra_line"):
+        return None  # po restarcie linia zaczyna się raz; kolejny początek to już nie restart
     if kind in REBOOT_KINDS:
         for e in judge:
             if e["action"] == "reboot" and when(e["ts"]) <= t <= when(e["ts"]) + REBOOT_WINDOW:
                 return "restart sędziego"
     return None
+
+
+def mark_extra_lines(events, judge):
+    """Restart instancji tłumaczy jeden nowy początek linii strażników. Drugi w tym samym
+    oknie mógł wysłać każdy, kto ma certyfikat instancji z dysku, więc zostaje niewyjaśniony."""
+    for e in judge:
+        if e["action"] != "reboot":
+            continue
+        start = when(e["ts"])
+        lines = [ev for ev in events if ev["kind"] == "linia-przerwana" and start <= when(ev["ts"]) <= start + REBOOT_WINDOW]
+        for ev in sorted(lines, key=lambda ev: when(ev["ts"]))[1:]:
+            ev["_extra_line"] = True
 
 
 def attacker_steps(path):
@@ -280,6 +295,8 @@ def cmd_report(attacker_log=None):
         sys.exit("dziennik sędziego jest pusty")
     since = when(judge[0]["ts"])
     events = [e for e in read_jsonl(STATE / "events.jsonl") if e["level"] != "INFO" and when(e["ts"]) >= since]
+
+    mark_extra_lines(events, judge)
 
     rows = [(when(e["ts"]), "SĘDZIA", e["action"] + "".join(" %s=%s" % kv for kv in e.items() if kv[0] not in ("ts", "action"))) for e in judge]
     if attacker_log:

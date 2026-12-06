@@ -36,7 +36,13 @@ KERN = {
     "uevent_helper": "/sys/kernel/uevent_helper",
 }
 BINFMT = "/proc/sys/fs/binfmt_misc"
-IMA = "/sys/kernel/security/ima"
+# Nowsze jądra trzymają IMA w integrity/ima, a pod starą nazwą zostawiają dowiązanie.
+# Lista pomiarów też bywa dowiązaniem do pliku z nazwą algorytmu. Strażnik dowiązań nie
+# przechodzi, więc zna obie nazwy katalogu i sam dobiera plik listy.
+IMA_DIRS = ("/sys/kernel/security/integrity/ima", "/sys/kernel/security/ima")
+IMA_LISTS = ("ascii_runtime_measurements",) + tuple(
+    "ascii_runtime_measurements_" + a for a in ("sha256", "sha1", "sha384", "sha512")
+)
 IMA_MAX = 5000
 HEX = re.compile(r"^[0-9a-f]{16,}$")
 PSEUDO_MAPS = ("[vdso]", "[vsyscall]", "[vvar]", "[vvar_vclock]")
@@ -427,15 +433,27 @@ def kern():
 # odczycie przez strażnika: nie ma tu próbkowania ani okna między sprawdzeniami.
 
 
+def _ima_open(names, flags=os.O_RDONLY):
+    """Otwiera pierwszy istniejący z plików IMA o podanych nazwach."""
+    last = OSError(errno.ENOENT, "brak IMA")
+    for d in IMA_DIRS:
+        for name in names:
+            try:
+                return H.open(d + "/" + name, flags)
+            except OSError as e:
+                last = e
+    raise last
+
+
 def _ima_state():
     """Bez IMA: None. Plik polityki istnieje, dopóki można ją podmienić: "open". Gdy jądro
     nie pozwala dopisywać reguł, po załadowaniu polityki plik znika: "sealed"."""
     try:
-        os.close(H.open(IMA + "/runtime_measurements_count"))
+        os.close(_ima_open(("runtime_measurements_count",)))
     except OSError:
         return None
     try:
-        os.close(H.open(IMA + "/policy", os.O_PATH))
+        os.close(_ima_open(("policy",), os.O_PATH))
     except OSError:
         return "sealed"
     return "open"
@@ -463,7 +481,7 @@ def ima(skip, limit):
     if not isinstance(skip, int) or not isinstance(limit, int) or skip < 0 or not 0 <= limit <= IMA_MAX:
         return {"err": "arg"}
     out, n = [], 0
-    with os.fdopen(H.open(IMA + "/ascii_runtime_measurements"), "r", errors="replace") as f:
+    with os.fdopen(_ima_open(IMA_LISTS), "r", errors="replace") as f:
         for line in f:
             if n >= skip and len(out) < limit:
                 out.append(_ima_entry(line.rstrip("\n")))

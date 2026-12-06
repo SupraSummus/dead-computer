@@ -5,15 +5,13 @@ Tu jest tylko praca do wykonania.
 
 ## Najpierw: sprawdzić na prawdziwej instancji
 
-Kod z tej listy przeszedł tylko test na jednej maszynie, bez systemd i bez IMA.
+Sprawdzone na Debianie 13 z jądrem 6.12 (próba na sucho z restartem, bez niewyjaśnionych alarmów):
+wdrożenie i nowy wzorzec, usługa pod systemd, ładowanie polityki IMA, format `ima-sig` z sha256,
+zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs.
 
-- Wdrożyć, zebrać nowy wzorzec i przejść kalibrację z restartem.
-- Usługa pod systemd: czy proces główny żyje, dopóki żyje linia, i czy po jej wygaśnięciu systemd zaczyna nową.
-- IMA: czy polityka z `agent/ima-policy` się ładuje i czy wiersze listy pomiarów mają format, który rozumie `observe._ima_entry`.
-  Z prawdziwej listy wziąć kilka wierszy i dopiero wtedy napisać test parsera.
-- IMA: ile wpisów spoza wzorca daje zdrowy system (do `ima_ignore` albo do wzorca).
-- Czy FAT na `/boot/efi` obsługuje odczyt z pominięciem pamięci podręcznej.
-  Jeśli tak, usunąć go z `skip_ok`.
+- Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho.
+- Test parsera `observe._ima_entry` na wierszach z prawdziwej listy pomiarów.
+- IMA na starszym jądrze: tam katalog i plik listy nie są dowiązaniami, a polityka może się ładować inaczej.
 
 ## Proste sprawdzenia do dopisania
 

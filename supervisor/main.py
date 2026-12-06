@@ -46,8 +46,9 @@ DEFAULTS = {
         # zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają
         "/run/systemd/transient/session-*.scope*",
     ],
-    # tu odczyt z pominięciem pamięci podręcznej może nie istnieć: partycja EFI i pliki w pamięci
-    "skip_ok": ["/boot/efi/*", "/run/*"],
+    # Wzorce ścieżek, gdzie odczyt z pominięciem pamięci podręcznej nie istnieje. Na jądrze 6.12
+    # działa wszędzie, także na FAT i tmpfs; starsze jądra potrzebują tu "/run/*".
+    "skip_ok": [],
     # Proces starszy niż tyle sekund musi mieć wiersz poleceń znany ze wzorca. Próg leży
     # powyżej 120 s, bo tyle sshd trzyma nieuwierzytelnione połączenie.
     "proc_age": 180,
