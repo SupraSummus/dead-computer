@@ -1,5 +1,5 @@
 [Unit]
-Description=Guardian agent (uruchamia straznikow na zlecenie nadzorcy)
+Description=Guardian (linia straznikow)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,7 +7,7 @@ Wants=network-online.target
 # Polityka pomiaru IMA, jeśli jądro ma IMA. Ładuje się raz na start systemu: gdy jądro nie
 # pozwala dopisywać reguł, kolejna próba po prostu się nie udaje.
 ExecStartPre=-/bin/sh -c 'cat /etc/guardian/ima-policy > /sys/kernel/security/ima/policy'
-ExecStart=/usr/bin/python3 -I -B /opt/guardian/agent.py
+ExecStart=/usr/bin/python3 -I -B /opt/guardian/guard.py
 Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=always
 RestartSec=5

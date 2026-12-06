@@ -8,7 +8,6 @@ import re
 import stat
 
 DELETED = " (deleted)"
-RAW_SAFE = re.compile(r"^[A-Za-z0-9_./+@:,=%~-]+$")  # jak u strażnika: reszty nie czyta przez debugfs
 
 
 def dev(level, kind, **fields):
@@ -141,11 +140,10 @@ class Baseline:
 
     def check_hash(self, path, r, via):
         if "skip" in r:
-            # Strażnik może pominąć drogę odczytu tylko tam, gdzie ona nie istnieje. Inaczej
-            # wystarczyłoby zamontować coś na pliku, żeby zniknął z widoku raw.
+            # Strażnik może pominąć drogę odczytu tylko tam, gdzie ona nie istnieje.
             if self._skip_ok is None:
                 self._skip_ok = re.compile("|".join(fnmatch.translate(x) for x in self.skip_ok) or r"(?!)")
-            if self._skip_ok.match(path) or (via == "raw" and not RAW_SAFE.match(path)):
+            if self._skip_ok.match(path):
                 return []
             return [dev("ALARM", "odczyt-pominiety", path=path, via=via)]
         if "sha" not in r:

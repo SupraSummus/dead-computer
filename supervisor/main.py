@@ -46,8 +46,8 @@ DEFAULTS = {
         # zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają
         "/run/systemd/transient/session-*.scope*",
     ],
-    # tu nie ma drogi obok systemu plików: partycja EFI i pliki w pamięci
-    "skip_ok": ["/boot/efi/*", "/run/*"],
+    # tu nie ma odczytu z pominięciem pamięci podręcznej: pliki, które leżą tylko w pamięci
+    "skip_ok": ["/run/*"],
     # Proces starszy niż tyle sekund musi mieć wiersz poleceń znany ze wzorca. Próg leży
     # powyżej 120 s, bo tyle sshd trzyma nieuwierzytelnione połączenie.
     "proc_age": 180,
@@ -55,20 +55,19 @@ DEFAULTS = {
     "argv_free": ["/usr/sbin/sshd"],
     # dozwolone połączenia wychodzące poza nadzorcą: [protokół, adres albo "*", port]
     "allow_out": [],
-    # Drogi odczytu treści pliku, z których losuje fabryka. "raw" czyta prosto z urządzenia
-    # przez debugfs, więc działa tylko na ext2/3/4: na innym systemie plików trzeba ją wyłączyć.
-    "views": ["vfs", "direct", "raw"],
+    # Drogi odczytu treści pliku, z których losuje fabryka: przez pamięć podręczną stron
+    # i z jej pominięciem. Zapis prosto na urządzenie blokowe rozjeżdża te dwa widoki.
+    "views": ["vfs", "direct"],
     # Lista pomiarów IMA: jądro zapisuje hash każdego pliku w chwili, gdy staje się kodem.
     # Włączone oznacza, że instancja ma IMA z polityką z agent/ima-policy; jej brak to alarm.
     "ima": False,
     # wzorce ścieżek z listy pomiarów, których nadzorca nie ocenia
     "ima_ignore": [],
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
-    "guards": 4,
+    "guards": 2,
     "round_interval": [2, 6],
     "hash_batch": 40,
     "ls_batch": 16,
-    "guard_lifetime": [180, 900],
     "round_timeout": 30,
     "enroll_timeout": 180,
     "give_up": 300,

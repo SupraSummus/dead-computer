@@ -1,8 +1,8 @@
-"""Fabryka strażników: z kilku klocków i losowości składa strażników i ich rundy.
+"""Fabryka rund: z kilku klocków i losowości składa to, co strażnik sprawdza w danej rundzie.
 
-Strażnik różni się drogą obserwacji (view), długością życia i tym, co dostaje do
-sprawdzenia. Kod strażnika jest dziedziczony w linii, fabryka składa tylko parametry. Losowanie odbywa się u nadzorcy, runda po rundzie, więc instancja nie zna
-z góry ani kolejności plików, ani chwili sprawdzenia.
+Strażnicy są jednakowi: kod dziedziczą w linii, a różni ich tylko to, co wylosują.
+Losowanie odbywa się u nadzorcy, runda po rundzie, więc instancja nie zna
+z góry ani kolejności plików, ani drogi odczytu, ani chwili sprawdzenia.
 """
 
 import re
@@ -64,18 +64,12 @@ class Factory:
         self.hot_dirs = [d for d in baseline.dirs() if HOT_DIRS.search(d)]
         self.ima_seen = 0  # ile wpisów listy pomiarów jądra nadzorca już ocenił
 
-    def view(self):
-        return self.rng.choice(self.cfg["views"])
-
-    def lifetime(self):
-        return self.rng.uniform(*self.cfg["guard_lifetime"])
-
-    def tasks(self, guard, peers):
+    def tasks(self, peers):
         rng, cfg = self.rng, self.cfg
         paths = self.files.draw(cfg["hash_batch"])
         if self.hot and rng.random() < 0.5:
             paths += rng.sample(self.hot, min(3, len(self.hot)))
-        tasks = [{"op": "self"}, {"op": "hash", "paths": paths, "via": guard.view}]
+        tasks = [{"op": "hash", "paths": paths, "via": rng.choice(cfg["views"])}]
         if rng.random() < 0.6:
             dirs = self.dirs.draw(cfg["ls_batch"])
             dirs += [d for d in rng.sample(self.hot_dirs, min(3, len(self.hot_dirs))) if d not in dirs]

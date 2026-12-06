@@ -4,11 +4,14 @@
 Klucz zapadki istnieje tylko w pamięci tego procesu. Restart, podmiana albo cofnięcie
 systemu gubią klucz, a nadzorca widzi to jako pękniętą zapadkę.
 
-Strażnik rodzi się ze strażnika. Tylko pierwszy w linii powstaje z plików na dysku,
-uruchomiony przez agenta. Każdy następny jest kopią żywego (fork, bez exec): dziedziczy
-wczytany kod, uchwyty do systemów plików i ustawienia TLS, a klucz dostaje wyliczony
-z klucza rodzica. Niczego nie czyta przy tym z dysku, więc podmiana plików strażnika
-albo interpretera nie daje wpływu na nowe pokolenie.
+Strażnik rodzi się ze strażnika. Tylko pierwszy w linii powstaje z plików na dysku
+i dostaje klucz od nadzorcy na słowo certyfikatu. Każdy następny jest kopią żywego
+(fork, bez exec): dziedziczy wczytany kod, uchwyty do systemów plików i ustawienia TLS,
+a klucz ma wyliczony z klucza rodzica. Niczego nie czyta przy tym z dysku, więc podmiana
+plików strażnika albo interpretera nie daje wpływu na nowe pokolenie.
+
+Proces uruchomiony przez system sam nie jest strażnikiem. Rodzi pierwszego i czeka, aż
+linia wygaśnie: wtedy kończy pracę, system uruchamia go ponownie i zaczyna się nowa linia.
 """
 
 import ctypes
@@ -27,6 +30,7 @@ import observe  # noqa: E402
 RECONNECT_LIMIT = 600
 CHILD_ID = re.compile(r"g[0-9]{1,9}")
 SALT = re.compile(r"[0-9a-f]{32}")
+PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER = 4, 36
 
 
 class Sealed:
@@ -42,26 +46,28 @@ class Rejected(Exception):
     """Nadzorca nie zna tego strażnika."""
 
 
-def prove(cfg, ctx, kind, guard_id, auth, extra):
-    """Nowe połączenie: nadzorca przysyła liczbę, strażnik odpowiada dowodem znajomości klucza."""
+def prove(cfg, ctx, guard_id, auth):
+    """Nowe połączenie: nadzorca przysyła liczbę, strażnik odpowiada dowodem znajomości klucza.
+    Tak samo zgłasza się nowo narodzony i ten, który wraca po zerwanym połączeniu."""
+    me = observe.identity()
     sock = common.connect(cfg, ctx=ctx)
     try:
-        common.send(sock, {"t": kind, "guard_id": guard_id})
+        common.send(sock, {"t": "guard", "guard_id": guard_id})
         msg = common.recv(sock)
         if msg["t"] != "challenge" or not isinstance(msg.get("nonce"), str):
             raise Rejected()
-        common.send(sock, {"t": "proof", "mac": common.proof(auth, kind, msg["nonce"], extra), **extra})
+        common.send(sock, {"t": "proof", "mac": common.proof(auth, msg["nonce"], me["pid"], me["start"]), **me})
     except BaseException:
         sock.close()
         raise
     return sock
 
 
-def reconnect(cfg, ctx, guard_id, auth):
+def connect(cfg, ctx, guard_id, auth):
     start, delay = time.monotonic(), 1
     while time.monotonic() - start < RECONNECT_LIMIT:
         try:
-            return prove(cfg, ctx, "resume", guard_id, auth, {})
+            return prove(cfg, ctx, guard_id, auth)
         except Rejected:
             sys.exit(5)
         except (OSError, common.ProtocolError):
@@ -95,39 +101,17 @@ def reap(children):
             children.discard(pid)
 
 
-def main():
-    token = sys.stdin.readline().strip()
-    try:
-        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE=0: bez zrzutów pamięci
-    except Exception:
-        pass
-    cfg = common.load_config()
-    ctx = common.context(cfg)
-    me = observe.self_info()
-    try:
-        sock = common.connect(cfg, ctx=ctx)
-        common.send(sock, {"t": "hello", "role": "guard", "token": token, "pid": me["pid"], "start": me["start"]})
-        init = common.recv(sock)
-        if init["t"] != "init":
-            sys.exit(2)
-        guard_id = init["guard_id"]
-        key = bytearray(bytes.fromhex(init["k0"]))
-    except (OSError, common.ProtocolError, KeyError, ValueError):
-        sys.exit(2)
-    del init, token
-    sys.meta_path.insert(0, Sealed)
-
+def serve(cfg, ctx, guard_id, key, sock):
+    """Życie jednego strażnika: rundy aż do śmierci. Wraca tylko w nowo narodzonym potomku,
+    z jego tożsamością i kluczem."""
     auth = common.derive(bytes(key), b"auth")
     seq, last, children = 0, None, set()
     while True:
         try:
             msg = common.recv(sock)
-            kind = msg["t"]
-            if kind == "retire":
-                sys.exit(0)
-            if kind == "unknown":
+            if msg["t"] == "unknown":
                 sys.exit(5)
-            if kind != "round":
+            if msg["t"] != "round":
                 continue
             n = msg.get("seq")
             if n == seq and last is not None:
@@ -137,32 +121,19 @@ def main():
             if n != seq + 1 or not isinstance(tasks, list):
                 sys.exit(4)
             reap(children)
-            results, born = [], None
+            results = []
             for task in tasks:
                 if isinstance(task, dict) and task.get("op") == "fork":
                     res, born = fork(task, key)
                     if born:
-                        break
+                        sock.close()  # połączenie i klucz rodzica zostają rodzicowi
+                        key[:] = bytes(len(key))
+                        return born
                     if "pid" in res:
                         children.add(res["pid"])
                     results.append(res)
                 else:
                     results.append(observe.run(task))
-            if born:
-                # Potomek: połączenie rodzica zostaje rodzicowi, a z jego stanu bierzemy tylko
-                # to, co wspólne dla linii. Własną zapadkę zaczynamy od klucza pochodnego.
-                sock.close()
-                key[:] = bytes(len(key))
-                guard_id, key = born
-                auth = common.derive(bytes(key), b"auth")
-                seq, last, children = 0, None, set()
-                observe.refresh()
-                me = observe.self_info()
-                try:
-                    sock = prove(cfg, ctx, "born", guard_id, auth, {"pid": me["pid"], "start": me["start"]})
-                except (Rejected, OSError, common.ProtocolError):
-                    os._exit(6)
-                continue
             body = common.canonical({"seq": n, "nonce": msg.get("nonce"), "results": results})
             raw = body.encode()
             last = {"t": "report", "body": body, "mac": common.mac(key, raw)}
@@ -176,7 +147,42 @@ def main():
                 sock.close()
             except OSError:
                 pass
-            sock = reconnect(cfg, ctx, guard_id, auth)
+            sock = connect(cfg, ctx, guard_id, auth)
+
+
+def genesis(cfg, ctx, root):
+    """Początek linii: jedyny raz, gdy klucz przychodzi od nadzorcy, a nie od rodzica."""
+    try:
+        sock = common.connect(cfg, ctx=ctx)
+        common.send(sock, {"t": "genesis", "root": root, **observe.identity()})
+        init = common.recv(sock)
+        if init["t"] != "init":
+            sys.exit(2)
+        return init["guard_id"], bytearray(bytes.fromhex(init["k0"])), sock
+    except (OSError, common.ProtocolError, KeyError, ValueError):
+        sys.exit(2)
+
+
+def main():
+    libc = ctypes.CDLL(None)
+    libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)  # osieroceni strażnicy zostają pod tym procesem
+    root = os.getpid()
+    if os.fork():
+        try:
+            while True:
+                os.wait()
+        except ChildProcessError:
+            sys.exit(1)  # linia wygasła
+    libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)  # bez zrzutów pamięci; potomkowie to dziedziczą
+    observe.refresh()
+    cfg = common.load_config()
+    ctx = common.context(cfg)
+    guard_id, key, sock = genesis(cfg, ctx, root)
+    sys.meta_path.insert(0, Sealed)
+    while True:
+        guard_id, key = serve(cfg, ctx, guard_id, key, sock)
+        observe.refresh()
+        sock = connect(cfg, ctx, guard_id, common.derive(bytes(key), b"auth"))
 
 
 if __name__ == "__main__":

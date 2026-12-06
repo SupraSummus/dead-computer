@@ -1,4 +1,4 @@
-"""Obserwacje, które strażnik umie wykonać. To jest cały słownik agenta.
+"""Obserwacje, które strażnik umie wykonać. To jest cały jego słownik.
 
 Na zewnątrz wychodzą tylko hashe i metadane, nigdy treść plików. Ścieżki spoza
 /etc/guardian/policy.json są odrzucane, więc o zasięgu decyduje właściciel instancji.
@@ -20,13 +20,9 @@ import mmap
 import os
 import re
 import stat
-import subprocess
 
 POLICY_PATH = "/etc/guardian/policy.json"
-DEBUGFS = "/usr/sbin/debugfs"
 CHUNK = 1 << 20
-RAW_SAFE = re.compile(r"^[A-Za-z0-9_./+@:,=%~-]+$")
-CODE_FILES = ("common.py", "observe.py", "guard.py", "agent.py")
 ARGV_MAX = 512
 HZ = os.sysconf("SC_CLK_TCK")
 KERN = {
@@ -43,7 +39,6 @@ IMA = "/sys/kernel/security/ima"
 IMA_MAX = 5000
 HEX = re.compile(r"^[0-9a-f]{16,}$")
 PSEUDO_MAPS = ("[vdso]", "[vsyscall]", "[vvar]", "[vvar_vclock]")
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _err(e):
@@ -138,19 +133,7 @@ def _load_policy():
     return tuple(a.rstrip("/") + "/" for a in allow if isinstance(a, str) and a.startswith("/"))
 
 
-def _root_device():
-    try:
-        for line in _text("/proc/%d/mounts" % PID).splitlines():
-            dev, mnt = line.split()[:2]
-            if mnt == "/" and dev.startswith("/dev/"):
-                return dev, os.stat(H.fds["/"]).st_dev
-    except OSError:
-        pass
-    return None, None
-
-
 ALLOW = _load_policy()
-ROOT_DEV, ROOT_ST_DEV = _root_device()
 
 
 def allowed(path):
@@ -167,7 +150,7 @@ def _sha_stream(f):
     return h.hexdigest()
 
 
-# --- trzy drogi do treści pliku -----------------------------------------------------
+# --- dwie drogi do treści pliku ------------------------------------------------------
 
 
 def _hash_vfs(fd):
@@ -190,33 +173,10 @@ def _hash_direct(fd):
         buf.close()
 
 
-def _hash_raw(path, size):
-    """debugfs: prosto z urządzenia blokowego, z pominięciem systemu plików jądra.
-
-    -D (O_DIRECT) omija też bufor urządzenia blokowego. Zapis pliku idzie obok tego bufora,
-    więc bez -D debugfs potrafi oddać dawną treść bloku zamiast tego, co leży na dysku.
-    -c nie wczytuje bitmap przy otwarciu. Na dysku bitmapa i jej suma w deskryptorze grupy
-    bywają chwilowo niezgodne (zgodność trzyma dziennik), a wtedy debugfs odmawia otwarcia.
-
-    To jedyna droga, która wciąż idzie po ścieżkach: debugfs jest osobnym programem z dysku
-    i sam otwiera urządzenie po nazwie.
-    """
-    proc = subprocess.Popen(
-        [DEBUGFS, "-c", "-D", "-R", "cat " + path, ROOT_DEV], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-    )
-    h = hashlib.sha256()
-    n = 0
-    for chunk in iter(lambda: proc.stdout.read(CHUNK), b""):
-        h.update(chunk)
-        n += len(chunk)
-    proc.wait()
-    return h.hexdigest() if n == size else None
-
-
 def hash_file(path, via):
     if not allowed(path):
         return {"err": "policy"}
-    if via not in ("vfs", "direct", "raw"):
+    if via not in ("vfs", "direct"):
         return {"err": "via"}
     try:
         # Najpierw sam uchwyt, bez otwierania treści: kolejka albo urządzenie w miejscu pliku
@@ -232,11 +192,6 @@ def hash_file(path, via):
     if not stat.S_ISREG(st.st_mode):
         return {"err": "type", **meta}
     try:
-        if via == "raw":
-            if ROOT_DEV is None or st.st_dev != ROOT_ST_DEV or not RAW_SAFE.match(path):
-                return {"skip": "raw", **meta}
-            sha = _hash_raw(path, st.st_size)
-            return {"sha": sha, **meta} if sha else {"err": "raw", **meta}
         fd = H.open(path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECT if via == "direct" else 0))
         try:
             now = os.fstat(fd)
@@ -546,24 +501,16 @@ def peer(targets):
         try:
             with _Proc(pid) as p:
                 state, ppid, start = p.stat_fields()
-                out.append({"alive": True, "start": start, "state": state, "ppid": ppid, "tracer": p.tracer()})
+                out.append({"alive": True, "start": start, "state": state, "tracer": p.tracer()})
         except (OSError, ValueError):
             out.append({"alive": False})
     return out
 
 
-def self_info():
+def identity():
+    """Po czym nadzorca i inni strażnicy poznają ten proces: pid i czas startu."""
     with _Proc(PID) as p:
-        _state, ppid, start = p.stat_fields()
-        tracer = p.tracer()
-    code = {}
-    for name in CODE_FILES:
-        try:
-            with os.fdopen(H.open(os.path.join(HERE, name)), "rb") as f:
-                code[name] = _sha_stream(f)
-        except OSError:
-            code[name] = None
-    return {"pid": PID, "ppid": ppid, "start": start, "tracer": tracer, "code": code}
+        return {"pid": PID, "start": p.stat_fields()[2]}
 
 
 # --- wejście ------------------------------------------------------------------------
@@ -603,8 +550,6 @@ def run(task):
             return {"r": peer(targets)}
         if op == "ima":
             return ima(task.get("skip"), task.get("max"))
-        if op == "self":
-            return self_info()
     except OSError as e:
         return _err(e)
     except Exception as e:  # jedno zadanie nie może zabić strażnika

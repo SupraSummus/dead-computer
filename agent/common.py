@@ -1,4 +1,4 @@
-"""Części wspólne nadzorcy i agenta: ramki, zapadka kluczy, połączenie TLS agenta."""
+"""Części wspólne nadzorcy i strażnika: ramki, zapadka kluczy, połączenie TLS strażnika."""
 
 import hashlib
 import hmac
@@ -82,12 +82,12 @@ def derive(key, label):
     return hmac.new(key, b"derive:" + label, hashlib.sha256).digest()
 
 
-def proof(auth, kind, nonce, extra):
+def proof(auth, nonce, pid, start):
     """Dowód, że po drugiej stronie jest strażnik znający klucz, a nie ktoś z samym certyfikatem."""
-    return mac(auth, canonical({"t": kind, "nonce": nonce, **extra}).encode())
+    return mac(auth, canonical({"nonce": nonce, "pid": pid, "start": start}).encode())
 
 
-# --- strona agenta ------------------------------------------------------------------
+# --- strona strażnika ------------------------------------------------------------------
 
 
 def load_config():

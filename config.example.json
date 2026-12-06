@@ -5,7 +5,6 @@
   "ssh_target": "debian@203.0.113.10",
   "ssh_key": ".ssh/claude_ovh_vps",
   "ssh_known_hosts": ".ssh/known_hosts",
-  "guards": 4,
   "ima": true,
   "allow_out": [["udp", "203.0.113.53", 53], ["tcp", "203.0.113.53", 53], ["udp", "*", 123]]
 }
