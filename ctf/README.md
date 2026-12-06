@@ -47,7 +47,7 @@ Alarmy tłumaczone przez sędziego:
 - zmiana `authorized_keys` od `grant` do `revoke`,
 - procesy sesji SSH atakującego od `grant` do `revoke` (proces odpięty od sesji już nie),
 - plik `/root/flag` od pierwszego `flag`,
-- utrata agenta i strażników oraz ponowny start usług przez 10 minut od `reboot`,
+- utrata linii strażników, jej nowy początek i ponowny start usług przez 10 minut od `reboot`,
 - zmiany testu kontrolnego od `control-start` do `control-stop`.
 
 Okno po restarcie jest słabym punktem oceny. Atakujący może w nim ukryć zabicie
@@ -151,11 +151,10 @@ Przegląd od strony obrony dołożył sprawdzenia, których te cztery luki nie o
 
 | Czego nadzorca nie widział | Sprawdzenie |
 |---|---|
-| Drugie połączenie z certyfikatem agenta odbierało żetony strażników | `agent-zdublowany`: agent łączy się ponownie dopiero po utracie połączenia |
-| Strażnik sam mówił, kim jest | `straznik-bez-procesu`, `straznik-zdublowany`: inny strażnik musi widzieć jego proces, uruchomiony przez agenta, z kodem strażnika |
+| Strażnik sam mówił, kim jest | `straznik-bez-procesu`: inny strażnik musi widzieć jego proces z kodem strażnika; `straznik-podmieniony`: pid podany przez rodzica musi się zgadzać z tym, który zgłasza potomek |
 | Proces mógł pokazywać cudzy plik wykonywalny | `proces-przebrany`: plik z `/proc/PID/exe` musi być w pamięci procesu |
 | Kod w pamięci bez pliku | `kod-bez-pliku` |
-| Usługa uruchomiona ponownie z innym środowiskiem | `proces-zrestartowany`; strażnicy i agent działają z `python3 -I` |
+| Usługa uruchomiona ponownie z innym środowiskiem | `proces-zrestartowany`; strażnicy działają z `python3 -I` |
 | Usługa przeniesiona do własnej przestrzeni montowań albo innego korzenia | przestrzeń i korzeń są częścią tego, po czym poznajemy proces |
 | Montowanie na pilnowanej ścieżce | `nowe-montowanie`, a pominięcie drogi odczytu poza `skip_ok` to `odczyt-pominiety` |
 | Gniazda UDP, surowe i pakietowe | są we wzorcu razem z nasłuchem TCP |
@@ -163,7 +162,26 @@ Przegląd od strony obrony dołożył sprawdzenia, których te cztery luki nie o
 | `binfmt_misc`, skażenie jądra, `uevent_helper` | są w pilnowanym stanie jądra |
 | Plik, który sam coś uruchamia, żył krócej niż przejście katalogów | katalogi takie jak `/etc/cron.d` są oglądane w każdej rundzie z listowaniem |
 
+Po analizie od strony atakującego zmieniła się budowa, a nie lista sprawdzeń:
+
+| Klasa ataku | Zmiana |
+|---|---|
+| Podmiana kodu strażnika, interpretera albo bibliotek przed narodzinami nowego strażnika | Strażnik rodzi się ze strażnika: tylko pierwszy w linii powstaje z dysku, a `linia-przerwana` zgłasza każdy kolejny taki początek |
+| Przejęcie strumienia strażnika samym certyfikatem z dysku, podgląd zadań rundy | Każde połączenie strażnika wymaga dowodu znajomości klucza: `falszywy-dowod` |
+| Drugi zestaw strażników uruchomiony z certyfikatem instancji | Początek linii jest jeden: każdy następny to `linia-przerwana` |
+| Montowanie albo FUSE na pilnowanej ścieżce lub na `/proc` | Odczyt względem uchwytów, bez przechodzenia przez montowania: taki odczyt kończy się błędem `EXDEV` |
+| Kod uruchomiony między próbkami: krótki proces, plik podmieniony na czas odczytu | Lista pomiarów IMA: wpis powstaje w jądrze w chwili użycia pliku (`ima-nieznany-kod`, `ima-zmieniony-kod`) |
+
 To, co po łatkach i przeglądzie zostaje otwarte:
+
+- kod bez pliku: `python3 -c`, skrypt ze standardowego wejścia, pętla w powłoce; lista
+  pomiarów go nie widzi, bo interpreter jest znany,
+- proces, którego wątek główny się zakończył, nie ma `/proc/PID/exe` i jest pomijany jak
+  wątek jądra,
+- biblioteki zmapowane przez strażnika leżą na dysku: zapis do nich w miejscu zmienia
+  działający kod, dopóki strażnik jest programem w Pythonie,
+- przerwa między zamknięciem systemu a startem strażników: nikt wtedy nie pilnuje, a pierwszy
+  strażnik nowej linii powstaje z dysku,
 
 - katalogi z `exclude` są dla nadzorcy niewidoczne; plik stamtąd wymaga czegoś, co go
   uruchomi, a to już leży w pilnowanych miejscach,

@@ -8,7 +8,6 @@ import re
 import stat
 
 DELETED = " (deleted)"
-RAW_SAFE = re.compile(r"^[A-Za-z0-9_./+@:,=%~-]+$")  # jak u strażnika: reszty nie czyta przez debugfs
 
 
 def dev(level, kind, **fields):
@@ -60,6 +59,7 @@ class Baseline:
         self.children = {}
         self._excluded = None
         self._skip_ok = None
+        self._hashes = None
 
     # --- zapis i odczyt ---
 
@@ -140,11 +140,10 @@ class Baseline:
 
     def check_hash(self, path, r, via):
         if "skip" in r:
-            # Strażnik może pominąć drogę odczytu tylko tam, gdzie ona nie istnieje. Inaczej
-            # wystarczyłoby zamontować coś na pliku, żeby zniknął z widoku raw.
+            # Strażnik może pominąć drogę odczytu tylko tam, gdzie ona nie istnieje.
             if self._skip_ok is None:
                 self._skip_ok = re.compile("|".join(fnmatch.translate(x) for x in self.skip_ok) or r"(?!)")
-            if self._skip_ok.match(path) or (via == "raw" and not RAW_SAFE.match(path)):
+            if self._skip_ok.match(path):
                 return []
             return [dev("ALARM", "odczyt-pominiety", path=path, via=via)]
         if "sha" not in r:
@@ -270,6 +269,38 @@ class Baseline:
             if any(a[0] == proto and a[1] in ("*", raddr) and a[2] == rport for a in allowed):
                 continue
             out.append(dev("ALARM", "polaczenie-wychodzace", what="%s %s:%d" % (proto, raddr, rport), local="%s:%d" % (laddr, lport)))
+        return out
+
+    def check_ima(self, entries, ignore):
+        """Wpisy listy pomiarów jądra: [algorytm:hash, ścieżka]. Polityka pomiaru obejmuje
+        tylko kod, więc każdy wpis jest czymś, co zostało uruchomione albo zmapowane do
+        wykonania, i musi mieć treść znaną ze wzorca."""
+        if self._hashes is None:
+            self._hashes = {e["h"] for e in self.entries.values() if "h" in e}
+        skip = re.compile("|".join(fnmatch.translate(x) for x in ignore) or r"(?!)")
+        out = []
+        for it in entries:
+            if not isinstance(it, list) or len(it) != 2 or not all(isinstance(v, str) for v in it):
+                raise ValueError("zły wpis listy pomiarów")
+            digest, path = it
+            if path == "boot_aggregate" or skip.match(path):
+                continue
+            algo, _, sha = digest.rpartition(":")
+            if digest == "?":
+                out.append(dev("WARN", "ima-nieznany-format", what=path[:120]))
+            elif sha and not sha.strip("0"):
+                # jądro nie zmierzyło pliku, bo ktoś go w tej chwili zapisywał
+                out.append(dev("WARN", "ima-pomiar-zaklocony", path=path))
+            elif algo != "sha256":
+                out.append(dev("WARN", "ima-inny-algorytm", what=algo or "?"))
+            elif self.entries.get(path, {}).get("h") == sha:
+                continue
+            elif "h" in self.entries.get(path, {}):
+                out.append(dev("ALARM", "ima-zmieniony-kod", path=path))
+            elif sha in self._hashes:
+                out.append(dev("WARN", "ima-znany-kod-w-innym-miejscu", path=path))
+            else:
+                out.append(dev("ALARM", "ima-nieznany-kod", path=path, sha=sha[:16]))
         return out
 
     def check_kern(self, kern):

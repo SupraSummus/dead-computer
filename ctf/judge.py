@@ -33,7 +33,7 @@ ORIG = CTF / "authorized_keys.orig"
 
 KEY_KINDS = ("zmieniona-tresc", "zmieniony-rozmiar")
 REBOOT_KINDS = (
-    "agent-rozlaczony", "agent-zrestartowany", "cisza", "straznik-utracony", "straznik-padl", "straznik-martwy",
+    "linia-przerwana", "cisza", "straznik-utracony", "straznik-martwy", "straznik-bez-procesu", "zerwane-polaczenie",
     "proces-zrestartowany",
 )
 # procesy, które system sam uruchamia na czas sesji użytkownika

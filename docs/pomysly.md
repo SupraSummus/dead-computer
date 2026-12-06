@@ -12,7 +12,7 @@ całość w [ctf/README.md](../ctf/README.md). Ten dokument opisuje idee, nie ob
 
 Dwie maszyny. **Nadzorca** to komputer, któremu ufamy. **Instancja** to żywy system,
 któremu nie ufamy: zakładamy, że ktoś mógł go przejąć. Na instancji działa **agent**,
-czyli przyczółek nadzorcy.
+czyli przyczółek nadzorcy. W kodzie agentem jest linia strażników: osobnego programu nie ma.
 
 Instancja sama dzwoni do nadzorcy, jednym szyfrowanym połączeniem TCP z certyfikatami
 przypiętymi po obu stronach. Rozważany był tunel WireGuard, ale daje on całą sieć IP
@@ -201,11 +201,14 @@ musi nadążać za zmianami. To jest prawdziwa cena zaakceptowania żywości.
 | Wzorzec u nadzorcy | Jest. Obejmuje cały dysk z jawną listą wyjątków. Zbiera go pierwszy strażnik z samej instancji, więc to zaufanie przy pierwszym użyciu. |
 | Porównanie z paczkami dystrybucji | Brak. |
 | Wąski protokół i polityka ścieżek | Jest. |
-| Zapadka | Jest, osobna dla każdego strażnika. Przetrwa zerwanie połączenia, nie przetrwa restartu nadzorcy. |
-| Fabryka | Jest. Losuje drogę odczytu (trzy), długość życia i zadania każdej rundy. Kod strażników jest jeden, różnią się parametrami. |
-| Wzajemne pilnowanie strażników | Jest. |
+| Zapadka | Jest, osobna dla każdego strażnika. Przetrwa zerwanie połączenia, nie przetrwa restartu nadzorcy. Każde połączenie strażnika wymaga dowodu znajomości klucza, sam certyfikat nie wystarcza. |
+| Fabryka | Zostało z niej losowanie rund: które pliki, którą z dwóch dróg odczytu, jakie sprawdzenia. Strażnicy są jednakowi. Wymiana pokoleń i droga przez debugfs zostały usunięte: po przejściu na dziedziczenie kodu nie wykrywały niczego, czego nie widzi reszta. |
+| Strażnik rodzi strażnika | Jest. Z plików instancji powstaje tylko pierwszy strażnik linii. Następni są kopiami żywych, z kluczem wyliczonym z klucza rodzica, i niczego nie czytają przy tym z dysku. Rodzą się, gdy brakuje do zadanej liczby. Nowy początek linii jest alarmem. Osobnego agenta nie ma. |
+| Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |
+| Lista pomiarów jądra (IMA) | Jest, jako sama obserwacja: jądro zapisuje hash każdego pliku, który staje się kodem, a nadzorca porównuje wpisy ze wzorcem. Włączane w konfiguracji nadzorcy. Nie sprawdzone na prawdziwej instancji. |
+| Wzajemne pilnowanie strażników | Jest. Daje szybkie wykrycie zabitego albo wstrzymanego strażnika, nie daje nowego widoku na system. |
 | Odcięcie roota od pamięci strażników | Częściowo: lockdown i Yama włączane przy wdrożeniu. Klucz nadal leży w pamięci zwykłego procesu, nie w jądrze. |
-| Wymuszanie w jądrze (IMA, verity) | Brak. |
+| Wymuszanie w jądrze (IMA z podpisami, verity) | Brak. |
 | Pomiar z zewnątrz | Częściowo: porównanie dysku ze wzorcem w trybie ratunkowym. Snapshotów i obrazu bazowego przez API jeszcze nie używamy. |
 | Zaufany początek przez API | Brak. Agent jest wgrywany po SSH na działający system. |
 | Odporność na samoistne zmiany | Obejście: automatyczne aktualizacje są wyłączone, a po zmianie zbiera się nowy wzorzec. |
