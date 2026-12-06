@@ -1,6 +1,6 @@
 # Nadzór nad żywym systemem: pomysły
 
-Ciąg dalszy [notatek o systemach żywych i martwych](../README.md). Tam kończy się na
+Ciąg dalszy [notatek o systemach żywych i martwych](systemy-zywe-i-martwe.md). Tam kończy się na
 dwóch otwartych pytaniach: jak zaufać przyczółkowi w środku systemu i jak nie dać
 nadzorcy wglądu w dane. Tu są pomysły, które z tych pytań wyrosły, i to, co z nich
 wyszło w praktyce na jednym tanim VPS-ie.
