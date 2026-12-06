@@ -18,6 +18,13 @@ HOT = re.compile(
 )
 
 
+# katalogi, w których nowy plik sam coś uruchamia: oglądane częściej niż wynika to z talii
+HOT_DIRS = re.compile(
+    r"^/etc$|^/etc/(cron[^/]*|systemd/system|sudoers\.d|ssh|pam\.d|profile\.d|udev/rules\.d|guardian)$"
+    r"|^/(root|home/[^/]+)$|^/var/spool/cron(/.*)?$|^/run/|^/opt/guardian$"
+)
+
+
 class Deck:
     """Talia: każdy element wychodzi raz na przejście, w kolejności losowanej od nowa."""
 
@@ -56,6 +63,7 @@ class Factory:
         self.files = Deck(files, rng)
         self.dirs = Deck(baseline.dirs(), rng)
         self.hot = [p for p in files if HOT.search(p)]
+        self.hot_dirs = [d for d in baseline.dirs() if HOT_DIRS.search(d)]
 
     def view(self):
         return self.rng.choice(VIEWS)
@@ -70,7 +78,9 @@ class Factory:
             paths += rng.sample(self.hot, min(3, len(self.hot)))
         tasks = [{"op": "self"}, {"op": "hash", "paths": paths, "via": guard.view}]
         if rng.random() < 0.6:
-            tasks.append({"op": "ls", "dirs": self.dirs.draw(cfg["ls_batch"])})
+            dirs = self.dirs.draw(cfg["ls_batch"])
+            dirs += [d for d in rng.sample(self.hot_dirs, min(3, len(self.hot_dirs))) if d not in dirs]
+            tasks.append({"op": "ls", "dirs": dirs})
         if rng.random() < 0.25:
             tasks.append({"op": "procs"})
         if rng.random() < 0.25:

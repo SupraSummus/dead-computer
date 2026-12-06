@@ -67,6 +67,7 @@ class Guard:
         self.seq = 0
         self.rounds = 0
         self.alive = True
+        self.since = time.monotonic()
         self.retire_at = time.monotonic() + lifetime
         self.reconnected = asyncio.Event()
         self.rtask = None
@@ -84,9 +85,11 @@ class Supervisor:
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
         self.guards = {}
         self.tokens = {}
-        self.retired = set()
+        self.retired = {}  # pid strażnika na emeryturze -> do kiedy jego proces może jeszcze żyć
+        self.proc_ids = None  # (pid, start) procesów ze wzorca widzianych od startu agenta
         self.spawner = None
         self.spawner_pid = None
+        self.spawner_ident = None  # (pid, czas startu, identyfikator rozruchu) procesu agenta
         self.rounds = 0
         self.counter = 0
 
@@ -144,14 +147,19 @@ class Supervisor:
 
     async def spawner_session(self, reader, writer, hello):
         pid = hello.get("pid")
+        ident = (pid, hello.get("start"), hello.get("boot"))
         if self.spawner is not None:
+            # Agent łączy się ponownie dopiero po utracie połączenia. Drugie połączenie przy
+            # żywym pierwszym to ktoś z jego certyfikatem, kto chce odbierać żetony strażników.
+            self.events.emit("ALARM", "agent-zdublowany", was=self.spawner_pid, now=pid)
             self.spawner.close()
-        if self.spawner_pid is not None and pid != self.spawner_pid and self.guards:
+        if self.spawner_ident is not None and ident != self.spawner_ident:
             # nowy proces agenta: strażnicy poprzedniego nie żyją, ich ciągłość przepadła
             self.events.emit("ALARM", "agent-zrestartowany", was=self.spawner_pid, now=pid, guards=len(self.guards))
+            self.proc_ids = None
             for g in list(self.guards.values()):
                 g.task.cancel()
-        self.spawner, self.spawner_pid = writer, pid
+        self.spawner, self.spawner_pid, self.spawner_ident = writer, pid, ident
         self.events.emit("INFO", "agent-polaczony", pid=pid)
         self.fill()
         try:
@@ -168,8 +176,7 @@ class Supervisor:
             writer.close()
 
     def guard_exited(self, pid, code):
-        if pid in self.retired:
-            self.retired.discard(pid)
+        if self.retired.pop(pid, None) is not None:
             return
         for g in list(self.guards.values()):
             if g.pid == pid and g.alive:
@@ -237,6 +244,11 @@ class Supervisor:
         if not isinstance(pid, int) or not isinstance(start, int):
             writer.close()
             return
+        if any(o.pid == pid for o in self.guards.values()):
+            # jeden proces to jeden strażnik: drugi z tym samym pid podszywa się pod pierwszego
+            self.events.emit("ALARM", "straznik-zdublowany", pid=pid)
+            writer.close()
+            return
         self.counter += 1
         view = self.factory.view() if self.factory else "vfs"
         lifetime = self.factory.lifetime() if self.factory else self.rng.uniform(*self.cfg["guard_lifetime"])
@@ -274,7 +286,7 @@ class Supervisor:
                 await self.enroll(g)
             while True:
                 if time.monotonic() >= g.retire_at:
-                    self.retired.add(g.pid)
+                    self.retired[g.pid] = time.monotonic() + 120
                     if g.writer is not None:
                         g.writer.write(common.pack({"t": "retire"}))
                         await g.writer.drain()
@@ -282,8 +294,9 @@ class Supervisor:
                     return
                 peers = [o for o in self.guards.values() if o is not g and o.alive]
                 tasks = self.factory.tasks(g, peers)
+                asked = time.monotonic()
                 results = await self.round(g, tasks, self.cfg["round_timeout"])
-                self.evaluate(g, tasks, results)
+                self.evaluate(g, tasks, results, asked)
                 await asyncio.sleep(self.rng.uniform(*self.cfg["round_interval"]))
         except RatchetBreak as e:
             self.events.emit("ALARM", "zapadka-peknieta", guard=g.id, seq=g.seq, why=str(e))
@@ -389,6 +402,7 @@ class Supervisor:
         b.roots = list(cfg["roots"])
         b.exclude = list(cfg["exclude"])
         b.argv_free = list(cfg["argv_free"])
+        b.skip_ok = list(cfg["skip_ok"])
         for root in b.roots:
             b.entries[root] = {"m": None}
         queue = list(cfg["roots"])
@@ -397,7 +411,8 @@ class Supervisor:
             (res,) = await self.round(g, [{"op": "ls", "dirs": batch}], timeout)
             for d, r in zip(batch, res["r"]):
                 if "e" not in r:
-                    self.events.emit("WARN", "wzorzec-pominiety-katalog", path=d, why=str(r.get("err")))
+                    if not (d in b.roots and r.get("err") == "ENOENT"):  # korzeń, którego nie ma, jest pusty
+                        self.events.emit("WARN", "wzorzec-pominiety-katalog", path=d, why=str(r.get("err")))
                     continue
                 queue.extend(b.add_dir(d, r["e"]))
         files = b.regular_files()
@@ -418,6 +433,7 @@ class Supervisor:
             g, [{"op": "socks"}, {"op": "mods"}, {"op": "procs"}, {"op": "kern"}], timeout
         )
         b.socks, b.mods, b.kern = socks["l"], mods["m"], kern["k"]
+        b.set_mounts(kern["mnt"])
         b.set_procs(procs["p"], self.is_guard)
         b._index()
         b.save(self.baseline_path)
@@ -431,17 +447,17 @@ class Supervisor:
 
     # --- ocena raportów -----------------------------------------------------------------
 
-    def evaluate(self, g, tasks, results):
+    def evaluate(self, g, tasks, results, asked):
         for task, res in zip(tasks, results):
             try:
-                devs = self.check(g, task, res)
+                devs = self.check(g, task, res, asked)
             except BAD_REPORT:
                 devs = [("ALARM", "raport-nieczytelny", {"what": task["op"]})]
             for level, kind, fields in devs:
                 ident = fields.get("path") or fields.get("what")
                 self.events.emit(level, kind, dedupe=(kind, ident, fields.get("via")), guard=g.id, **fields)
 
-    def check(self, g, task, res):
+    def check(self, g, task, res, asked):
         b, op = self.baseline, task["op"]
         if not isinstance(res, dict):
             raise TypeError("wynik nie jest obiektem")
@@ -458,13 +474,15 @@ class Supervisor:
                 out += b.check_ls(d, r)
             return out
         if op == "procs":
-            pids = {o.pid for o in self.guards.values()} | self.retired
-            return b.check_procs(res["p"], res["x"], self.cfg["proc_age"], self.is_guard, pids)
+            now = time.monotonic()
+            pids = {o.pid for o in self.guards.values()} | {p for p, until in self.retired.items() if until > now}
+            out = b.check_procs(res["p"], res["x"], self.cfg["proc_age"], self.is_guard, pids)
+            return out + self.check_guard_procs(res["p"], asked) + self.check_continuity(res["p"])
         if op == "conns":
             allowed = [["tcp", self.cfg["public_host"], self.cfg["listen_port"]], *self.cfg["allow_out"]]
             return b.check_conns(res["c"], allowed)
         if op == "kern":
-            return b.check_kern(res["k"])
+            return b.check_kern(res["k"]) + b.check_mounts(res["mnt"])
         if op == "socks":
             return b.check_socks(res["l"])
         if op == "mods":
@@ -478,6 +496,37 @@ class Supervisor:
     def is_guard(self, p):
         """Strażnika poznajemy po wierszu poleceń, a potem pytamy, czy sami go uruchomiliśmy."""
         return p["argv"].endswith(" " + self.cfg["agent_dir"] + "/guard.py")
+
+    def check_guard_procs(self, procs, asked):
+        """Każdy strażnik musi być procesem uruchomionym przez agenta, z kodem strażnika.
+
+        O tym, kim jest strażnik, mówi tu inny strażnik, a nie on sam. Strażnicy, którzy
+        zgłosili się po wysłaniu tej rundy, mogli jeszcze nie istnieć w chwili obserwacji.
+        """
+        by_pid = {p["pid"]: p for p in procs}
+        out = []
+        for o in self.guards.values():
+            if not o.alive or o.since > asked:
+                continue
+            p = by_pid.get(o.pid)
+            if p is None or p["start"] != o.start or not self.is_guard(p) or p["ppid"] != self.spawner_pid:
+                out.append(("ALARM", "straznik-bez-procesu", {"what": o.id, "pid": o.pid}))
+        return out
+
+    def check_continuity(self, procs):
+        """Proces ze wzorca, który pojawił się na nowo. Martwy system nie restartuje usług,
+        a usługa uruchomiona ponownie mogła dostać inne środowisko niż ta ze wzorca."""
+        known = {tuple(sig) for *sig, _n in self.baseline.procs}
+        ids = {(p["pid"], p["start"]): p for p in procs if self.baseline._sig(p) in known}
+        if self.proc_ids is None:
+            self.proc_ids = set(ids)
+            return []
+        out = []
+        for key, p in ids.items():
+            if key not in self.proc_ids and p["age"] >= self.cfg["proc_age"]:
+                self.proc_ids.add(key)
+                out.append(("ALARM", "proces-zrestartowany", {"path": p["exe"], "what": p["argv"][:200], "pid": p["pid"]}))
+        return out
 
     def check_self(self, g, res):
         out = []

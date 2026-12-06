@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 -B /opt/guardian/agent.py
+ExecStart=/usr/bin/python3 -I -B /opt/guardian/agent.py
 Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=always
 RestartSec=5

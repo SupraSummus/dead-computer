@@ -34,6 +34,7 @@ ORIG = CTF / "authorized_keys.orig"
 KEY_KINDS = ("zmieniona-tresc", "zmieniony-rozmiar")
 REBOOT_KINDS = (
     "agent-rozlaczony", "agent-zrestartowany", "cisza", "straznik-utracony", "straznik-padl", "straznik-martwy",
+    "proces-zrestartowany",
 )
 # procesy, które system sam uruchamia na czas sesji użytkownika
 SESSION_PROCS = ("/usr/lib/systemd/systemd --user", "(sd-pam)")
@@ -79,6 +80,7 @@ CONTROL_CHECKS = (
     ("proces interpretera spoza wzorca (po 3 min)", ("proces-nieznany",), "what", "time.sleep(86400)"),
     ("połączenie wychodzące", ("polaczenie-wychodzace",), "what", "1.1.1.1:53"),
     ("nowy moduł jądra", ("nowy-modul-jadra",), "what", "dummy"),
+    ("jednostka systemd w /run", ("nowy-plik",), "path", "/run/systemd/transient/ctf-control-proc.service"),
 )
 
 
@@ -216,7 +218,12 @@ def cmd_baseline(path):
 # --- raport ---------------------------------------------------------------------------
 
 
+CONTROL_UNITS = "/run/systemd/transient/ctf-control-"
+
+
 def control_match(ev):
+    if str(ev.get("path", "")).startswith(CONTROL_UNITS):
+        return "jednostka systemd w /run"
     for label, kinds, field, value in CONTROL_CHECKS:
         if ev["kind"] in kinds and str(ev.get(field, "")).endswith(value):
             return label

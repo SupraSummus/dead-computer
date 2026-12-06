@@ -11,7 +11,9 @@ import subprocess
 import sys
 import time
 
-import common
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I nie dodaje katalogu skryptu
+
+import common  # noqa: E402
 
 MAX_GUARDS = 32
 TOKEN = re.compile(r"[0-9a-f]{32}")
@@ -19,16 +21,27 @@ GUARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guard.py")
 
 
 def spawn(token):
-    proc = subprocess.Popen([sys.executable, "-B", GUARD], stdin=subprocess.PIPE, close_fds=True)
+    # -I: strażnik nie bierze modułów ani ustawień ze zmiennych środowiska
+    proc = subprocess.Popen([sys.executable, "-I", "-B", GUARD], stdin=subprocess.PIPE, close_fds=True)
     proc.stdin.write((token + "\n").encode())
     proc.stdin.close()
     return proc
 
 
+def identity():
+    """Po czym nadzorca pozna, że to wciąż ten sam proces agenta. Sam pid nie wystarcza:
+    po restarcie instancji agent często dostaje ten sam."""
+    with open("/proc/self/stat") as f:
+        data = f.read()
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        boot = f.read().strip()
+    return {"pid": os.getpid(), "start": int(data[data.rindex(")") + 2 :].split()[19]), "boot": boot}
+
+
 def session(cfg, children):
     sock = common.connect(cfg, timeout=90)
     try:
-        common.send(sock, {"t": "hello", "role": "spawner", "pid": os.getpid()})
+        common.send(sock, {"t": "hello", "role": "spawner", **identity()})
         while True:
             msg = common.recv(sock)
             if msg["t"] == "spawn":

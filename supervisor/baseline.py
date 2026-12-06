@@ -8,6 +8,7 @@ import re
 import stat
 
 DELETED = " (deleted)"
+RAW_SAFE = re.compile(r"^[A-Za-z0-9_./+@:,=%~-]+$")  # jak u strażnika: reszty nie czyta przez debugfs
 
 
 def dev(level, kind, **fields):
@@ -54,8 +55,11 @@ class Baseline:
         self.procs = []  # [plik wykonywalny, wiersz poleceń, liczba]
         self.argv_free = []  # pliki wykonywalne, które same zmieniają swój wiersz poleceń
         self.kern = {}
+        self.mounts = []
+        self.skip_ok = []  # wzorce ścieżek, których nie da się czytać z pominięciem systemu plików
         self.children = {}
         self._excluded = None
+        self._skip_ok = None
 
     # --- zapis i odczyt ---
 
@@ -70,6 +74,7 @@ class Baseline:
         b.socks, b.mods = data["socks"], data["mods"]
         b.exclude, b.procs, b.kern = data.get("exclude", []), data.get("procs", []), data.get("kern", {})
         b.argv_free = data.get("argv_free", [])
+        b.mounts, b.skip_ok = data.get("mounts", []), data.get("skip_ok", [])
         b._index()
         return b
 
@@ -77,7 +82,7 @@ class Baseline:
         data = {
             "roots": self.roots, "exclude": self.exclude, "entries": self.entries,
             "socks": self.socks, "mods": self.mods, "procs": self.procs, "argv_free": self.argv_free,
-            "kern": self.kern,
+            "kern": self.kern, "mounts": self.mounts, "skip_ok": self.skip_ok,
         }
         tmp = path + ".tmp"
         with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
@@ -97,6 +102,11 @@ class Baseline:
             pattern = "|".join(fnmatch.translate(x) for x in self.exclude) or r"(?!)"
             self._excluded = re.compile(pattern)
         return self._excluded.match(path) is not None
+
+    def under_excluded(self, path):
+        """Czy ścieżka albo któryś z jej katalogów nadrzędnych jest wyjątkiem."""
+        parts = path.split("/")
+        return any(self.excluded("/".join(parts[:i]) or "/") for i in range(2, len(parts) + 1))
 
     # --- budowanie ---
 
@@ -130,7 +140,13 @@ class Baseline:
 
     def check_hash(self, path, r, via):
         if "skip" in r:
-            return []
+            # Strażnik może pominąć drogę odczytu tylko tam, gdzie ona nie istnieje. Inaczej
+            # wystarczyłoby zamontować coś na pliku, żeby zniknął z widoku raw.
+            if self._skip_ok is None:
+                self._skip_ok = re.compile("|".join(fnmatch.translate(x) for x in self.skip_ok) or r"(?!)")
+            if self._skip_ok.match(path) or (via == "raw" and not RAW_SAFE.match(path)):
+                return []
+            return [dev("ALARM", "odczyt-pominiety", path=path, via=via)]
         if "sha" not in r:
             return [dev("ALARM", "plik-nieczytelny", path=path, via=via, why=str(r.get("err")))]
         if r["sha"] != self.entries[path].get("h"):
@@ -138,6 +154,10 @@ class Baseline:
         return []
 
     def check_ls(self, d, r):
+        if r.get("err") == "ENOENT" and self.entries[d]["m"] is None and not self.children.get(d):
+            # Korzeń bez zawartości we wzorcu może nie istnieć: /run/systemd/transient powstaje
+            # dopiero z pierwszą jednostką. Gdy istnieje, każdy wpis w nim jest nowym plikiem.
+            return []
         if "e" not in r:
             return [dev("ALARM", "katalog-nieczytelny", path=d, why=str(r.get("err")))]
         seen = {}
@@ -167,7 +187,8 @@ class Baseline:
         return out
 
     def _sig(self, p):
-        return (p["exe"], "*" if p["exe"] in self.argv_free else p["argv"])
+        """Po czym poznajemy proces: plik, wiersz poleceń i to, jakie pliki widzi."""
+        return (p["exe"], "*" if p["exe"] in self.argv_free else p["argv"], bool(p["ns"]), p["root"])
 
     def set_procs(self, procs, is_guard):
         """Zapamiętuje, jakie procesy działają przy zbieraniu wzorca. Strażników zna nadzorca."""
@@ -176,7 +197,7 @@ class Baseline:
             if not is_guard(p):
                 sig = self._sig(p)
                 counts[sig] = counts.get(sig, 0) + 1
-        self.procs = sorted([exe, argv, n] for (exe, argv), n in counts.items())
+        self.procs = sorted([*sig, n] for sig, n in counts.items())
 
     def check_procs(self, procs, maps, min_age, is_guard, guard_pids):
         """Pliki wykonywalne procesów, ich wiersze poleceń i zmapowany kod.
@@ -186,7 +207,7 @@ class Baseline:
         wzorca. Krótko żyjące procesy są pomijane, bo nie da się ich wyliczyć z góry.
         """
         out = []
-        known = {(exe, argv): n for exe, argv, n in self.procs}
+        known = {tuple(sig): n for *sig, n in self.procs}
         by_pid = {p["pid"]: p for p in procs}
         counts = {}
         for p in procs:
@@ -204,6 +225,11 @@ class Baseline:
                 out.append(dev("ALARM", "proces-ze-zmienionego-pliku", path=exe, pid=pid))
             if age < min_age:
                 continue
+            if p["own"] is False:
+                # plik z /proc/PID/exe nie jest w pamięci procesu: dowiązanie podmieniono
+                out.append(dev("ALARM", "proces-przebrany", path=exe, what=argv[:200], pid=pid))
+            if p["anon"]:
+                out.append(dev("ALARM", "kod-bez-pliku", path=exe, what=argv[:200], pid=pid, n=p["anon"]))
             if is_guard(p):
                 if pid not in guard_pids:
                     out.append(dev("ALARM", "falszywy-straznik", what=argv[:200], pid=pid))
@@ -211,13 +237,16 @@ class Baseline:
             sig = self._sig(p)
             if sig not in known:
                 out.append(
-                    dev("ALARM", "proces-nieznany", path=exe, what=argv[:200], pid=pid, uid=p.get("uid"), ssh=_from_ssh(p, by_pid))
+                    dev(
+                        "ALARM", "proces-nieznany", path=exe, what=argv[:200], pid=pid, uid=p.get("uid"),
+                        ssh=_from_ssh(p, by_pid), ns=sig[2], root=sig[3],
+                    )
                 )
                 continue
             counts[sig] = counts.get(sig, 0) + 1
-        for (exe, argv), n in sorted(counts.items()):
-            if n > known[(exe, argv)]:
-                out.append(dev("ALARM", "proces-nadliczbowy", path=exe, what=argv[:200], was=known[(exe, argv)], now=n))
+        for sig, n in sorted(counts.items()):
+            if n > known[sig]:
+                out.append(dev("ALARM", "proces-nadliczbowy", path=sig[0], what=sig[1][:200], was=known[sig], now=n))
         for path, pid in sorted(maps.items()):
             if not isinstance(path, str):
                 raise ValueError("złe mapowanie")
@@ -233,7 +262,7 @@ class Baseline:
         Połączenie na porcie, na którym instancja nasłuchuje, jest przychodzące: o tym, kto
         może się tak połączyć, decydują pliki ze wzorca, a nie ten test.
         """
-        listening = {port for _proto, _addr, port in self.socks}
+        listening = {port for kind, _addr, port in self.socks if kind.startswith("tcp")}
         out = []
         for proto, laddr, lport, raddr, rport in conns:
             if ipaddress.ip_address(raddr).is_loopback or (proto == "tcp" and lport in listening):
@@ -249,6 +278,17 @@ class Baseline:
             for name, was in sorted(self.kern.items())
             if kern.get(name) != was
         ]
+
+    def set_mounts(self, mounts):
+        self.mounts = sorted(m for m in mounts if not self.under_excluded(m[0]))
+
+    def check_mounts(self, mounts):
+        """Montowanie na pilnowanej ścieżce pokazuje strażnikom inne pliki niż leżą na dysku."""
+        base = {tuple(m) for m in self.mounts}
+        cur = {tuple(m) for m in mounts if not self.under_excluded(m[0])}
+        out = [dev("ALARM", "nowe-montowanie", path=m[0], what="%s %s %s" % m[1:]) for m in sorted(cur - base)]
+        out += [dev("WARN", "zniknelo-montowanie", path=m[0], what="%s %s %s" % m[1:]) for m in sorted(base - cur)]
+        return out
 
     def check_socks(self, socks):
         base = {tuple(s) for s in self.socks}

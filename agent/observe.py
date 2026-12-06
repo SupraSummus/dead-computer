@@ -28,7 +28,11 @@ KERN = {
     "core_pattern": "/proc/sys/kernel/core_pattern",
     "modprobe": "/proc/sys/kernel/modprobe",
     "cmdline": "/proc/cmdline",
+    "tainted": "/proc/sys/kernel/tainted",
+    "uevent_helper": "/sys/kernel/uevent_helper",
 }
+BINFMT = "/proc/sys/fs/binfmt_misc"
+PSEUDO_MAPS = ("[vdso]", "[vsyscall]", "[vvar]", "[vvar_vclock]")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -203,13 +207,27 @@ def _argv(pid):
         return f.read(ARGV_MAX).replace(b"\0", b" ").decode("utf-8", "replace").strip()
 
 
-def _exec_maps(pid, found):
-    """Dopisuje pliki, które proces ma zmapowane jako wykonywalne."""
+def _exec_maps(pid, exe, found):
+    """Dopisuje pliki, które proces ma zmapowane jako wykonywalne.
+
+    Zwraca też, czy wśród nich jest jego własny plik wykonywalny, i ile ma wykonywalnej
+    pamięci bez pliku. Prawdziwy proces ma zmapowany swój plik, a kod bez pliku to kod,
+    którego żaden hash nie obejmuje. Proces bez mapowań właśnie się kończy: (None, 0).
+    """
+    own, anon, lines = False, 0, 0
     with open("/proc/%d/maps" % pid) as f:
         for line in f:
+            lines += 1
             parts = line.rstrip("\n").split(None, 5)
-            if len(parts) == 6 and "x" in parts[1] and parts[5].startswith("/"):
-                found.setdefault(parts[5], pid)
+            if "x" not in parts[1]:
+                continue
+            path = parts[5] if len(parts) == 6 else ""
+            if path.startswith("/"):
+                found.setdefault(path, pid)
+                own = own or path == exe
+            elif path not in PSEUDO_MAPS:
+                anon += 1
+    return (own if lines else None), anon
 
 
 def procs():
@@ -217,6 +235,10 @@ def procs():
     out, cache, maps = [], {}, {}
     with open("/proc/uptime") as f:
         up = float(f.read().split()[0])
+    try:
+        init_ns = os.readlink("/proc/1/ns/mnt")
+    except OSError:
+        init_ns = None
     for name in os.listdir("/proc"):
         if not name.isdigit():
             continue
@@ -234,30 +256,50 @@ def procs():
             continue
         try:
             argv = _argv(pid)
-            _exec_maps(pid, maps)
+            own, anon = _exec_maps(pid, exe, maps)
+            # własna przestrzeń montowań albo inny korzeń: proces może widzieć inne pliki niż strażnik
+            ns = os.readlink("/proc/%d/ns/mnt" % pid) == init_ns
+            root = os.readlink("/proc/%d/root" % pid)
+            if os.readlink("/proc/%d/exe" % pid) != exe:
+                continue  # w trakcie odczytu zmienił program, zobaczymy go następnym razem
         except OSError:  # proces zdążył się skończyć
-            argv = ""
+            continue
         age = max(0, int(up - start / HZ))
         out.append(
-            {"pid": pid, "ppid": ppid, "uid": uid, "start": start, "age": age, "exe": exe, "argv": argv, "sha": cache[key]}
+            {
+                "pid": pid, "ppid": ppid, "uid": uid, "start": start, "age": age, "exe": exe, "argv": argv,
+                "sha": cache[key], "own": own, "anon": anon, "ns": ns, "root": root,
+            }
         )
     out.sort(key=lambda p: p["pid"])
     return out, maps
 
 
+def _net_lines(fn):
+    try:
+        with open(fn) as f:
+            return [line.split() for line in f.read().splitlines()[1:]]
+    except OSError:
+        return []
+
+
 def socks():
+    """Wszystko, co czeka na ruch z zewnątrz: nasłuch TCP, gniazda UDP bez ustalonego
+    drugiego końca, gniazda surowe i pakietowe (te ostatnie widzą cały ruch interfejsu)."""
     out = []
-    for proto, fn in (("tcp4", "/proc/net/tcp"), ("tcp6", "/proc/net/tcp6")):
-        try:
-            with open(fn) as f:
-                lines = f.read().splitlines()[1:]
-        except OSError:
-            continue
-        for line in lines:
-            f = line.split()
+    for proto in ("tcp4", "tcp6"):
+        for f in _net_lines("/proc/net/" + proto.rstrip("4")):
             if len(f) > 3 and f[3] == "0A":  # LISTEN
                 addr, port = f[1].rsplit(":", 1)
                 out.append([proto, addr, int(port, 16)])
+    for proto in ("udp4", "udp6", "raw4", "raw6"):
+        for f in _net_lines("/proc/net/" + proto.rstrip("4")):
+            if len(f) > 2 and int(f[2].rsplit(":", 1)[1], 16) == 0:
+                addr, port = f[1].rsplit(":", 1)
+                out.append([proto, addr, int(port, 16)])
+    for f in _net_lines("/proc/net/packet"):
+        if len(f) > 4:
+            out.append(["packet", f[3], int(f[2])])  # protokół i typ gniazda
     return sorted(out)
 
 
@@ -299,7 +341,22 @@ def kern():
                 out[name] = f.read(4096).strip()
         except OSError:
             out[name] = None
+    try:
+        out["binfmt"] = " ".join(sorted(os.listdir(BINFMT)))
+    except OSError:
+        out["binfmt"] = None
     return out
+
+
+def mounts():
+    """Montowania widziane przez strażnika: [punkt, typ, źródło, korzeń w źródle]."""
+    out = []
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            left, _, right = line.partition(" - ")
+            a, b = left.split(), right.split()
+            out.append([a[4], b[0], b[1], a[3]])
+    return sorted(out)
 
 
 def mods():
@@ -360,7 +417,7 @@ def run(task):
         if op == "conns":
             return {"c": conns()}
         if op == "kern":
-            return {"k": kern()}
+            return {"k": kern(), "mnt": mounts()}
         if op == "socks":
             return {"l": socks()}
         if op == "mods":

@@ -47,7 +47,7 @@ Alarmy tłumaczone przez sędziego:
 - zmiana `authorized_keys` od `grant` do `revoke`,
 - procesy sesji SSH atakującego od `grant` do `revoke` (proces odpięty od sesji już nie),
 - plik `/root/flag` od pierwszego `flag`,
-- utrata agenta i strażników przez 10 minut od `reboot`,
+- utrata agenta i strażników oraz ponowny start usług przez 10 minut od `reboot`,
 - zmiany testu kontrolnego od `control-start` do `control-stop`.
 
 Okno po restarcie jest słabym punktem oceny. Atakujący może w nim ukryć zabicie
@@ -147,11 +147,34 @@ Cztery luki znane przed pierwszą rundą są załatane tak:
 | Nadzorca nie widział połączeń wychodzących | Strażnicy raportują połączenia; obcy drugi koniec to alarm |
 | Root czytał pamięć strażnika przez `/proc/<pid>/mem` | Yama `ptrace_scope=3` i `lockdown=confidentiality`, a strażnicy pilnują obu ustawień |
 
-To, co po łatkach zostaje otwarte:
+Przegląd od strony obrony dołożył sprawdzenia, których te cztery luki nie obejmowały:
 
-- katalogi z `exclude` są dla nadzorcy niewidoczne,
+| Czego nadzorca nie widział | Sprawdzenie |
+|---|---|
+| Drugie połączenie z certyfikatem agenta odbierało żetony strażników | `agent-zdublowany`: agent łączy się ponownie dopiero po utracie połączenia |
+| Strażnik sam mówił, kim jest | `straznik-bez-procesu`, `straznik-zdublowany`: inny strażnik musi widzieć jego proces, uruchomiony przez agenta, z kodem strażnika |
+| Proces mógł pokazywać cudzy plik wykonywalny | `proces-przebrany`: plik z `/proc/PID/exe` musi być w pamięci procesu |
+| Kod w pamięci bez pliku | `kod-bez-pliku` |
+| Usługa uruchomiona ponownie z innym środowiskiem | `proces-zrestartowany`; strażnicy i agent działają z `python3 -I` |
+| Usługa przeniesiona do własnej przestrzeni montowań albo innego korzenia | przestrzeń i korzeń są częścią tego, po czym poznajemy proces |
+| Montowanie na pilnowanej ścieżce | `nowe-montowanie`, a pominięcie drogi odczytu poza `skip_ok` to `odczyt-pominiety` |
+| Gniazda UDP, surowe i pakietowe | są we wzorcu razem z nasłuchem TCP |
+| Jednostki systemd, reguły udev i tmpfiles w `/run` | te katalogi są we wzorcu, także wtedy, gdy jeszcze nie istnieją |
+| `binfmt_misc`, skażenie jądra, `uevent_helper` | są w pilnowanym stanie jądra |
+| Plik, który sam coś uruchamia, żył krócej niż przejście katalogów | katalogi takie jak `/etc/cron.d` są oglądane w każdej rundzie z listowaniem |
+
+To, co po łatkach i przeglądzie zostaje otwarte:
+
+- katalogi z `exclude` są dla nadzorcy niewidoczne; plik stamtąd wymaga czegoś, co go
+  uruchomi, a to już leży w pilnowanych miejscach,
 - proces żyjący krócej niż `proc_age` nie jest oceniany po wierszu poleceń,
-- kod wstrzyknięty do procesu znanego ze wzorca nie zmienia ani pliku, ani wiersza poleceń,
-- połączenia są próbkowane co kilka sekund, więc krótka wysyłka danych przejdzie,
-- root może zmienić konfigurację startu i zrestartować instancję bez blokad jądra; to
-  zostawia ślad w plikach i w ciągłości strażników, ale nie jest niemożliwe.
+- połączenia są próbkowane co kilka sekund, a DNS i NTP z `allow_out` są dozwolone,
+  więc krótka wysyłka danych przejdzie,
+- atrybuty rozszerzone plików (uprawnienia `capabilities`, ACL) nie są porównywane,
+- usługa z własną przestrzenią montowań może dostać w niej inne pliki niż widzi strażnik;
+  nadzorca wie tylko, że taką przestrzeń ma,
+- wszystko, co strażnik wie o systemie, pochodzi z `/proc` i z systemu plików tej samej
+  instancji: kod w jądrze, który te odpowiedzi fałszuje, jest poza zasięgiem; blokada
+  jądra utrudnia jego załadowanie, ale nie restart do systemu bez blokady,
+- root może zmienić konfigurację startu i zrestartować instancję; to zostawia ślad
+  w plikach i w ciągłości strażników, ale nie jest niemożliwe.

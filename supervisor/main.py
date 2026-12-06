@@ -26,14 +26,25 @@ DEFAULTS = {
     "agent_dir": "/opt/guardian",
     # Wzorzec obejmuje cały dysk. Wyjątki to to, co zmienia się samo w zdrowym systemie:
     # każdy z nich jest miejscem, którego nadzorca nie widzi.
-    "roots": ["/"],
+    # Z /run pilnujemy tylko katalogów, z których systemd, udev i tmpfiles biorą
+    # konfigurację: plik położony tam działa jak plik w /etc, tyle że do restartu.
+    "roots": [
+        "/",
+        "/run/systemd/system", "/run/systemd/system.control", "/run/systemd/transient",
+        "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late",
+        "/run/udev/rules.d", "/run/tmpfiles.d",
+    ],
     "exclude": [
         "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/log", "/var/cache",
         # zapisywane przy każdym starcie systemu
         "/var/lib/systemd/random-seed",
         "/var/lib/cloud/data/status.json",
         "/var/lib/cloud/instances/*/boot-finished",
+        # zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają
+        "/run/systemd/transient/session-*.scope*",
     ],
+    # tu nie ma drogi obok systemu plików: partycja EFI i pliki w pamięci
+    "skip_ok": ["/boot/efi/*", "/run/*"],
     # Proces starszy niż tyle sekund musi mieć wiersz poleceń znany ze wzorca. Próg leży
     # powyżej 120 s, bo tyle sshd trzyma nieuwierzytelnione połączenie.
     "proc_age": 180,

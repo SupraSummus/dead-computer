@@ -6,11 +6,14 @@ systemu gubią klucz, a nadzorca widzi to jako pękniętą zapadkę.
 """
 
 import ctypes
+import os
 import sys
 import time
 
-import common
-import observe
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I nie dodaje katalogu skryptu
+
+import common  # noqa: E402
+import observe  # noqa: E402
 
 RECONNECT_LIMIT = 600
 
