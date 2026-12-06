@@ -35,3 +35,7 @@ Kod z tej listy przeszedł tylko test na jednej maszynie, bez systemd i bez IMA.
 - Kod bez pliku (`python3 -c`, pętla w powłoce): nie widzi go ani lista pomiarów, ani hash pliku wykonywalnego.
 - IMA z podpisami nadzorcy: wymuszanie zamiast obserwacji.
   Do decyzji właściciela, bo blokuje, a strażnik ma tylko obserwować.
+
+## Porządki
+
+- Lista luk „zostaje otwarte” w `ctf/README.md` powtarza punkty stąd. Opis luki zostawić w jednym miejscu, a w drugim odesłać.

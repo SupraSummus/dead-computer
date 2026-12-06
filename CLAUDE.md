@@ -1,6 +1,7 @@
 # Wskazówki do pracy w tym repo
 
 Test całości: `python3 -m unittest discover tests` (Linux 5.6+, openssl, kilka sekund).
+Praca do zrobienia jest w `TODO.md`.
 
 Zasady, które już zapadły:
 
@@ -10,4 +11,9 @@ Zasady, które już zapadły:
 - Mechanizm zostaje tylko wtedy, gdy wykrywa coś, czego reszta nie widzi.
 - Nie ma osobnego agenta. Katalog `agent/` to kod strony instancji, czyli linii strażników.
 
-Kod i dokumenty są po polsku, prostym językiem. Praca do zrobienia jest w `TODO.md`.
+Kod i dokumenty są po polsku, prostym językiem.
+W dokumentach jedno zdanie na wiersz, bez zawijania na sztywno.
+Starsze dokumenty przełamujemy przy okazji ich edycji.
+Każda rzecz jest opisana w jednym miejscu, a inne miejsca do niego odsyłają.
+Dotyczy to kodu, dokumentów i kodu z dokumentami.
+Dokument mówi to, czego nie widać od razu z kodu i komentarzy.

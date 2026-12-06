@@ -8,6 +8,7 @@ Strażnik niczego nie zatrzymuje ani nie blokuje.
 
 Skąd ten pomysł: [docs/systemy-zywe-i-martwe.md](docs/systemy-zywe-i-martwe.md).
 Co z niego wyszło i dlaczego tak: [docs/pomysly.md](docs/pomysly.md).
+Znane luki: [ctf/README.md](ctf/README.md).
 
 ## Jak to działa
 
@@ -33,40 +34,11 @@ Praca do zrobienia jest w [TODO.md](TODO.md).
 
 ## Uruchomienie
 
-Nadzorca potrzebuje Pythona 3 i `openssl`.
-Instancja potrzebuje Linuksa 5.6+ i Pythona 3, a `deploy.sh` zakłada Debiana z GRUB-em.
-
-Ustawienia są w `config.json`.
-Wzór jest w `config.example.json`, a pozostałe klucze z wartościami domyślnymi w `supervisor/main.py`.
+Nadzorca potrzebuje Pythona 3 i `openssl`, a `deploy.sh` zakłada instancję z Debianem i GRUB-em.
+Kroki, ustawienia i wymagania wobec instancji wypisuje:
 
 ```bash
-cp config.example.json config.json
+python3 supervisor/main.py
 ```
 
-```bash
-python3 supervisor/main.py pki
-```
-
-```bash
-./deploy.sh
-```
-
-```bash
-python3 supervisor/main.py serve
-```
-
-`pki` tworzy certyfikaty obu stron w `state/pki/`.
-`serve` bez wzorca najpierw go zbiera.
 Zdarzenia (`INFO`, `WARN`, `ALARM`) idą na wyjście i do `state/events.jsonl`.
-Po zamierzonej zmianie na instancji usuń `state/baseline.json` i uruchom `serve` ponownie.
-
-Test całości (Linux 5.6+, `openssl`, kilka sekund):
-
-```bash
-python3 -m unittest discover tests
-```
-
-## Granice
-
-Atakujący z rootem co do zasady wygra, a celem jest, żeby niezauważona zmiana była droga.
-Znane luki i sposób ich mierzenia są w [ctf/README.md](ctf/README.md).
