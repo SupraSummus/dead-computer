@@ -73,7 +73,7 @@ class Line(unittest.TestCase):
         cls.services = []
         cls.addClassCleanup(cls.stop_services)
         cls.start_service()
-        cls.wait(lambda: len(cls.sup.alive()) == GUARDS, "linia nie urosła do zadanej liczby")
+        cls.wait(lambda: len(cls.sup.born()) == GUARDS, "linia nie urosła do zadanej liczby")
 
     @classmethod
     def start_service(cls):
@@ -107,8 +107,7 @@ class Line(unittest.TestCase):
 
     def test_1_line_grows_from_one_guard(self):
         """Z dysku powstaje jeden strażnik, reszta rodzi się z niego, bez żadnego alarmu o linii."""
-        born = [g for g in self.sup.alive() if g.pid != min(o.pid for o in self.sup.alive())]
-        self.assertEqual(len(born), GUARDS - 1)
+        self.assertEqual([g.origin for g in self.sup.born()].count("dysk"), 1)
         alarms = {"linia-przerwana", "straznik-podmieniony", "falszywy-dowod", "zapadka-peknieta", "zadanie-odrzucone"}
         self.assertFalse(alarms & set(self.kinds()))
 
@@ -118,7 +117,7 @@ class Line(unittest.TestCase):
 
     def test_3_certificate_alone_does_not_take_a_stream(self):
         """Kto ma certyfikat instancji, ale nie klucz strażnika, nie przejmie jego połączenia."""
-        victim = self.sup.alive()[0]
+        victim = self.sup.born()[0]
         sock = common.connect(common.load_config())
         self.addCleanup(sock.close)
         common.send(sock, {"t": "guard", "guard_id": victim.id})
@@ -129,26 +128,26 @@ class Line(unittest.TestCase):
         self.wait(lambda: victim.rounds > rounds + 2, "strażnik przestał raportować po próbie przejęcia")
 
     def test_4_guard_returns_after_lost_connection(self):
-        victim = self.sup.alive()[0]
+        victim = self.sup.born()[0]
         old, rounds = victim.writer, victim.rounds
         self.loop.call_soon_threadsafe(old.close)
         self.wait(lambda: victim.writer not in (old, None) and victim.rounds > rounds + 2,
                   "strażnik nie wrócił z dowodem klucza")
-        self.assertTrue(victim.alive)
+        self.assertIn(victim, self.sup.born())
 
     def test_5_dead_guard_is_replaced_from_the_line(self):
-        victim = self.sup.alive()[-1]
+        victim = self.sup.born()[-1]
         os.kill(victim.pid, signal.SIGKILL)
         self.saw("straznik-martwy")
-        self.wait(lambda: len(self.sup.alive()) == GUARDS and victim not in self.sup.alive(), "linia się nie dopełniła")
+        self.wait(lambda: len(self.sup.born()) == GUARDS and victim not in self.sup.born(), "linia się nie dopełniła")
         self.assertNotIn("linia-przerwana", self.kinds())
 
     def test_6_second_line_is_an_alarm(self):
         """Nowy początek z dysku przy żywej linii: alarm, niezależnie od tego, kto go zaczął."""
-        old = {g.id for g in self.sup.alive()}
+        old = {g.id for g in self.sup.born()}
         self.start_service()
         self.saw("linia-przerwana")
-        self.wait(lambda: len(self.sup.alive()) == GUARDS and not old & {g.id for g in self.sup.alive()},
+        self.wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()},
                   "nowa linia nie zastąpiła starej")
 
 

@@ -15,9 +15,6 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 
 ## Proste sprawdzenia do dopisania
 
-- Proces z zakończonym wątkiem głównym: nie ma `/proc/PID/exe`, więc `observe.procs` bierze go za wątek jądra.
-  Wątek jądra poznawać po fladze `PF_KTHREAD`.
-- `*` we wzorcach `exclude` obejmuje też `/`, więc `session-*.scope*` chowa dowolną jednostkę o takiej nazwie.
 - Kod startowy poza systemem plików (MBR, partycja BIOS boot): nie ma go ani we wzorcu, ani w `ctf/offline.py`.
 - `allow_out` z `["udp", "*", 123]` przepuszcza dowolny host. Przypiąć serwery czasu.
 - Talia losuje pliki bez zwracania, więc po sprawdzeniu plik jest bezpieczny do końca przejścia.

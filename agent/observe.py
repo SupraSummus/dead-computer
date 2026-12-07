@@ -45,6 +45,7 @@ IMA_LISTS = ("ascii_runtime_measurements",) + tuple(
 )
 IMA_MAX = 5000
 HEX = re.compile(r"^[0-9a-f]{16,}$")
+PF_KTHREAD = 0x00200000  # flaga procesu w /proc/PID/stat: wątek jądra
 PSEUDO_MAPS = ("[vdso]", "[vsyscall]", "[vvar]", "[vvar_vclock]")
 
 
@@ -178,38 +179,35 @@ def _hash_direct(fd):
         buf.close()
 
 
+VIEWS = {"vfs": (0, _hash_vfs), "direct": (os.O_DIRECT, _hash_direct)}
+
+
 def hash_file(path, via):
     if not allowed(path):
         return {"err": "policy"}
-    if via not in ("vfs", "direct"):
+    if via not in VIEWS:
         return {"err": "via"}
+    flag, read = VIEWS[via]
     try:
         # Najpierw sam uchwyt, bez otwierania treści: kolejka albo urządzenie w miejscu pliku
         # nie zawiesi strażnika.
         probe = H.open(path, os.O_PATH | os.O_NOFOLLOW)
-    except OSError as e:
-        return _err(e)
-    try:
-        st = os.fstat(probe)
-    finally:
-        os.close(probe)
-    meta = {"m": st.st_mode, "u": st.st_uid, "g": st.st_gid, "s": st.st_size}
-    if not stat.S_ISREG(st.st_mode):
-        return {"err": "type", **meta}
-    try:
-        fd = H.open(path, os.O_RDONLY | os.O_NOFOLLOW | (os.O_DIRECT if via == "direct" else 0))
+        try:
+            st = os.fstat(probe)
+        finally:
+            os.close(probe)
+        if not stat.S_ISREG(st.st_mode):
+            return {"err": "type"}
+        fd = H.open(path, os.O_RDONLY | os.O_NOFOLLOW | flag)
         try:
             now = os.fstat(fd)
             if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
-                return {"err": "race", **meta}  # między uchwytem a odczytem podstawiono inny plik
-            sha = _hash_vfs(fd) if via == "vfs" else _hash_direct(fd)
+                return {"err": "race"}  # między uchwytem a odczytem podstawiono inny plik
+            return {"sha": read(fd)}
         finally:
             os.close(fd)
     except OSError as e:
-        if via == "direct" and e.errno == errno.EINVAL:
-            return {"skip": "direct", **meta}
-        return {**_err(e), **meta}
-    return {"sha": sha, **meta}
+        return _err(e)
 
 
 # --- katalogi -----------------------------------------------------------------------
@@ -268,7 +266,7 @@ class _Proc:
     def stat_fields(self):
         data = self.text("stat")
         rest = data[data.rindex(")") + 2 :].split()
-        return rest[0], int(rest[1]), int(rest[19])  # stan, ppid, czas startu
+        return rest[0], int(rest[1]), int(rest[19]), int(rest[6])  # stan, ppid, czas startu, flagi
 
     def tracer(self):
         for line in self.text("status").splitlines():
@@ -302,7 +300,12 @@ class _Proc:
 
 
 def procs():
-    """Procesy z plikiem wykonywalnym, wierszem poleceń i wiekiem oraz mapowania wykonywalne."""
+    """Wszystkie procesy poza wątkami jądra, oraz pliki zmapowane przez nie jako wykonywalne.
+
+    Każdy proces ma pid, rodzica, czas startu, wiek i stan. Resztę (plik wykonywalny z hashem,
+    wiersz poleceń, śledzącego, mapowania) ma ten, którego da się obejrzeć: nie da się
+    procesu, który właśnie się skończył, ani takiego, którego wątek główny już nie żyje.
+    """
     out, cache, maps = [], {}, {}
     up = float(_text("/proc/uptime").split()[0])
     try:
@@ -318,42 +321,43 @@ def procs():
     for name in names:
         if not name.isdigit():
             continue
-        pid = int(name)
         try:
-            p = _Proc(pid)
-        except OSError:
+            with _Proc(int(name)) as p:
+                state, ppid, start, flags = p.stat_fields()
+                if flags & PF_KTHREAD:
+                    continue
+                entry = {
+                    "pid": int(name), "ppid": ppid, "uid": os.fstat(p.fd).st_uid, "start": start,
+                    "age": max(0, int(up - start / HZ)), "state": state,
+                }
+                try:
+                    entry.update(_details(p, entry["pid"], cache, maps, init_ns))
+                except OSError:
+                    pass
+                out.append(entry)
+        except (OSError, ValueError):  # proces zdążył zniknąć
             continue
-        with p:
-            try:
-                exe = p.link("exe")  # wątki jądra nie mają exe
-                _state, ppid, start = p.stat_fields()
-                uid = os.fstat(p.fd).st_uid
-                with os.fdopen(os.open("exe", os.O_RDONLY, dir_fd=p.fd), "rb") as f:
-                    st = os.fstat(f.fileno())
-                    key = (st.st_dev, st.st_ino)
-                    if key not in cache:
-                        cache[key] = _sha_stream(f)
-            except (OSError, ValueError):
-                continue
-            try:
-                argv = p.argv()
-                own, anon = p.exec_maps(exe, maps, pid)
-                # własna przestrzeń montowań albo inny korzeń: proces może widzieć inne pliki niż strażnik
-                ns = p.link("ns/mnt") == init_ns
-                root = p.link("root")
-                if p.link("exe") != exe:
-                    continue  # w trakcie odczytu zmienił program, zobaczymy go następnym razem
-            except OSError:  # proces zdążył się skończyć
-                continue
-        age = max(0, int(up - start / HZ))
-        out.append(
-            {
-                "pid": pid, "ppid": ppid, "uid": uid, "start": start, "age": age, "exe": exe, "argv": argv,
-                "sha": cache[key], "own": own, "anon": anon, "ns": ns, "root": root,
-            }
-        )
     out.sort(key=lambda p: p["pid"])
     return out, maps
+
+
+def _details(p, pid, cache, maps, init_ns):
+    exe = p.link("exe")
+    with os.fdopen(os.open("exe", os.O_RDONLY, dir_fd=p.fd), "rb") as f:
+        st = os.fstat(f.fileno())
+        key = (st.st_dev, st.st_ino)
+        if key not in cache:
+            cache[key] = _sha_stream(f)
+    argv, tracer = p.argv(), p.tracer()
+    own, anon = p.exec_maps(exe, maps, pid)
+    out = {
+        "exe": exe, "sha": cache[key], "argv": argv, "tracer": tracer, "own": own, "anon": anon,
+        # własna przestrzeń montowań albo inny korzeń: proces może widzieć inne pliki niż strażnik
+        "ns": p.link("ns/mnt") == init_ns, "root": p.link("root"),
+    }
+    if p.link("exe") != exe:
+        raise ProcessLookupError()  # w trakcie odczytu zmienił program: zobaczymy go następnym razem
+    return out
 
 
 def _net(name):
@@ -408,7 +412,7 @@ def conns():
 
 
 def kern():
-    """Ustawienia jądra, od których zależy, czy da się czytać pamięć strażników."""
+    """Ustawienia jądra: czy da się czytać pamięć strażników i co jądro uruchamia samo."""
     out = {}
     for name, path in KERN.items():
         try:
@@ -507,22 +511,6 @@ def mods():
     return sorted(line.split()[0] for line in data.splitlines() if line.strip())
 
 
-def peer(targets):
-    out = []
-    for t in targets[:16]:
-        pid = t.get("pid") if isinstance(t, dict) else None
-        if not isinstance(pid, int) or pid <= 0:
-            out.append({"err": "arg"})
-            continue
-        try:
-            with _Proc(pid) as p:
-                state, ppid, start = p.stat_fields()
-                out.append({"alive": True, "start": start, "state": state, "tracer": p.tracer()})
-        except (OSError, ValueError):
-            out.append({"alive": False})
-    return out
-
-
 def identity():
     """Po czym nadzorca i inni strażnicy poznają ten proces: pid i czas startu."""
     with _Proc(os.getpid()) as p:
@@ -553,17 +541,8 @@ def run(task):
             return {"p": found, "x": maps}
         if op == "conns":
             return {"c": conns()}
-        if op == "kern":
-            return {"k": kern(), "mnt": mounts()}
-        if op == "socks":
-            return {"l": socks()}
-        if op == "mods":
-            return {"m": mods()}
-        if op == "peer":
-            targets = task.get("targets")
-            if not isinstance(targets, list):
-                return {"err": "arg"}
-            return {"r": peer(targets)}
+        if op == "state":
+            return {"s": {"socks": socks(), "mods": mods(), "mounts": mounts(), "kern": kern()}}
         if op == "ima":
             return ima(task.get("skip"), task.get("max"))
     except OSError as e:

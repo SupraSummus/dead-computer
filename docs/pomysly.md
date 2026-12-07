@@ -206,7 +206,7 @@ musi nadążać za zmianami. To jest prawdziwa cena zaakceptowania żywości.
 | Strażnik rodzi strażnika | Jest. Z plików instancji powstaje tylko pierwszy strażnik linii. Następni są kopiami żywych, z kluczem wyliczonym z klucza rodzica, i niczego nie czytają przy tym z dysku. Rodzą się, gdy brakuje do zadanej liczby. Nowy początek linii jest alarmem. Osobnego agenta nie ma. |
 | Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |
 | Lista pomiarów jądra (IMA) | Jest, jako sama obserwacja: jądro zapisuje hash każdego pliku, który staje się kodem, a nadzorca porównuje wpisy ze wzorcem. Włączane w konfiguracji nadzorcy. Nie sprawdzone na prawdziwej instancji. |
-| Wzajemne pilnowanie strażników | Jest. Daje szybkie wykrycie zabitego albo wstrzymanego strażnika, nie daje nowego widoku na system. |
+| Wzajemne pilnowanie strażników | Jest, bez osobnego mechanizmu: strażnik jest procesem jak każdy inny, a nadzorca porównuje listę procesów od jednego strażnika z tym, co wie o linii. |
 | Odcięcie roota od pamięci strażników | Częściowo: lockdown i Yama włączane przy wdrożeniu. Klucz nadal leży w pamięci zwykłego procesu, nie w jądrze. |
 | Wymuszanie w jądrze (IMA z podpisami, verity) | Brak. |
 | Pomiar z zewnątrz | Częściowo: porównanie dysku ze wzorcem w trybie ratunkowym. Snapshotów i obrazu bazowego przez API jeszcze nie używamy. |

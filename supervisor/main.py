@@ -10,6 +10,8 @@ ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`.
 
 Ustawienia są w config.json (wzór: config.example.json). Wzorzec, klucze i dziennik
 zdarzeń leżą w state/. Nowy wzorzec: usuń state/baseline.json i uruchom serve.
+Wzorzec zbieraj na systemie, który działa dłużej niż `proc_age`: młodsze procesy do niego
+nie wchodzą.
 """
 
 import asyncio
@@ -27,6 +29,8 @@ DEFAULTS = {
     "listen_port": 23799,
     "agent_ips": [],
     "agent_dir": "/opt/guardian",
+    # Listy ścieżek są wzorcami: `*` i `?` nie przechodzą przez `/`, `**` przechodzi.
+    #
     # Wzorzec obejmuje cały dysk. Wyjątki to to, co zmienia się samo w zdrowym systemie:
     # każdy z nich jest miejscem, którego nadzorca nie widzi.
     # Z /run pilnujemy tylko katalogów, z których systemd, udev i tmpfiles biorą
@@ -46,9 +50,17 @@ DEFAULTS = {
         # zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają
         "/run/systemd/transient/session-*.scope*",
     ],
-    # Wzorce ścieżek, gdzie odczyt z pominięciem pamięci podręcznej nie istnieje. Na jądrze 6.12
-    # działa wszędzie, także na FAT i tmpfs; starsze jądra potrzebują tu "/run/*".
-    "skip_ok": [],
+    # Pliki i katalogi oglądane częściej, niż wynika to z kolejki: to, od czego zależy logowanie,
+    # uprawnienia i start systemu, oraz katalogi, w których nowy plik sam coś uruchamia.
+    "hot": [
+        "/opt/guardian", "/opt/guardian/**", "/etc/guardian", "/etc/guardian/**",
+        "/etc", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/ld.so.preload",
+        "/etc/sudoers.d", "/etc/sudoers.d/**", "/etc/ssh", "/etc/ssh/**", "/etc/pam.d", "/etc/pam.d/**",
+        "/etc/cron*", "/etc/cron*/**", "/etc/systemd/system", "/etc/systemd/system/**",
+        "/etc/profile.d", "/etc/udev/rules.d", "/var/spool/cron", "/var/spool/cron/**", "/run/**",
+        "/root", "/root/.*", "/home/*", "/home/*/.*", "**/authorized_keys",
+        "/usr/sbin/sshd", "/usr/bin/sudo", "/usr/bin/su", "/usr/bin/python3*", "/usr/lib/systemd/systemd", "/boot/*",
+    ],
     # Proces starszy niż tyle sekund musi mieć wiersz poleceń znany ze wzorca. Próg leży
     # powyżej 120 s, bo tyle sshd trzyma nieuwierzytelnione połączenie.
     "proc_age": 180,
@@ -58,6 +70,8 @@ DEFAULTS = {
     "allow_out": [],
     # Drogi odczytu treści pliku, z których losuje fabryka: przez pamięć podręczną stron
     # i z jej pominięciem. Zapis prosto na urządzenie blokowe rozjeżdża te dwa widoki.
+    # Jądro starsze niż 6.6 nie czyta z pominięciem pamięci podręcznej plików w /run:
+    # tam zostaje sama droga "vfs".
     "views": ["vfs", "direct"],
     # Lista pomiarów IMA: jądro zapisuje hash każdego pliku w chwili, gdy staje się kodem.
     # Włączone oznacza, że instancja ma IMA z polityką z agent/ima-policy; jej brak to alarm.

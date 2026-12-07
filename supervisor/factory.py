@@ -5,22 +5,9 @@ Losowanie odbywa się u nadzorcy, runda po rundzie, więc instancja nie zna
 z góry ani kolejności plików, ani drogi odczytu, ani chwili sprawdzenia.
 """
 
-import re
 import time
 
-# pliki sprawdzane częściej niż wynika to z talii
-HOT = re.compile(
-    r"^/opt/guardian/|^/etc/guardian/|/authorized_keys$|^/etc/(passwd|shadow|group|sudoers|ld\.so\.preload)$"
-    r"|^/etc/(sudoers\.d|ssh|pam\.d|cron[^/]*|systemd/system)/|^/usr/sbin/sshd$|^/usr/bin/(sudo|su|python3[^/]*)$"
-    r"|^/usr/lib/systemd/systemd$|^/boot/[^/]+$|^/var/spool/cron/|^/(root|home/[^/]+)/\.[^/]+$"
-)
-
-
-# katalogi, w których nowy plik sam coś uruchamia: oglądane częściej niż wynika to z talii
-HOT_DIRS = re.compile(
-    r"^/etc$|^/etc/(cron[^/]*|systemd/system|sudoers\.d|ssh|pam\.d|profile\.d|udev/rules\.d|guardian)$"
-    r"|^/(root|home/[^/]+)$|^/var/spool/cron(/.*)?$|^/run/|^/opt/guardian$"
-)
+from baseline import globs
 
 
 class Deck:
@@ -57,37 +44,34 @@ class Factory:
     def __init__(self, cfg, baseline, rng):
         self.cfg = cfg
         self.rng = rng
-        files = baseline.regular_files()
+        hot = globs(cfg["hot"])
+        files, dirs = baseline.regular_files(), baseline.dirs()
         self.files = Deck(files, rng)
-        self.dirs = Deck(baseline.dirs(), rng)
-        self.hot = [p for p in files if HOT.search(p)]
-        self.hot_dirs = [d for d in baseline.dirs() if HOT_DIRS.search(d)]
-        self.ima_seen = 0  # ile wpisów listy pomiarów jądra nadzorca już ocenił
+        self.dirs = Deck(dirs, rng)
+        # gorące pliki i katalogi wychodzą częściej, niż wynika to z talii
+        self.hot_files = [p for p in files if hot.fullmatch(p)]
+        self.hot_dirs = [d for d in dirs if hot.fullmatch(d)]
 
-    def tasks(self, peers):
+    def some(self, items, n=3):
+        return self.rng.sample(items, min(n, len(items)))
+
+    def tasks(self, ima_seen):
+        """Zadania jednej rundy. `ima_seen` to miejsce, do którego lista pomiarów jest już oceniona."""
         rng, cfg = self.rng, self.cfg
         paths = self.files.draw(cfg["hash_batch"])
-        if self.hot and rng.random() < 0.5:
-            paths += rng.sample(self.hot, min(3, len(self.hot)))
+        if rng.random() < 0.5:
+            paths += self.some(self.hot_files)
         tasks = [{"op": "hash", "paths": paths, "via": rng.choice(cfg["views"])}]
         if rng.random() < 0.6:
             dirs = self.dirs.draw(cfg["ls_batch"])
-            dirs += [d for d in rng.sample(self.hot_dirs, min(3, len(self.hot_dirs))) if d not in dirs]
-            tasks.append({"op": "ls", "dirs": dirs})
-        if rng.random() < 0.25:
+            tasks.append({"op": "ls", "dirs": dirs + [d for d in self.some(self.hot_dirs) if d not in dirs]})
+        if rng.random() < 0.4:
             tasks.append({"op": "procs"})
         if rng.random() < 0.25:
-            tasks.append({"op": "socks"})
-        if rng.random() < 0.25:
             tasks.append({"op": "conns"})
-        if rng.random() < 0.1:
-            tasks.append({"op": "mods"})
-        if rng.random() < 0.1:
-            tasks.append({"op": "kern"})
+        if rng.random() < 0.25:
+            tasks.append({"op": "state"})
         if cfg["ima"] and rng.random() < 0.5:
-            tasks.append({"op": "ima", "skip": self.ima_seen, "max": 2000})
-        if peers and rng.random() < 0.6:
-            chosen = rng.sample(peers, min(2, len(peers)))
-            tasks.append({"op": "peer", "targets": [{"pid": p.pid} for p in chosen], "ids": [p.id for p in chosen]})
+            tasks.append({"op": "ima", "skip": ima_seen, "max": 2000})
         rng.shuffle(tasks)
         return tasks

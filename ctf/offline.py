@@ -8,13 +8,19 @@ pod /mnt. Czyta dysk bez udziału jądra i narzędzi instancji, więc pokazuje, 
 weryfikator widzi inaczej niż strażnicy. Nie zależy od reszty repo.
 """
 
-import fnmatch
 import hashlib
 import json
 import os
 import re
 import stat
 import sys
+
+
+def globs(patterns):
+    """Wzorce ścieżek jak u nadzorcy: `*` i `?` nie przechodzą przez `/`, `**` przechodzi."""
+    wild = {"**": ".*", "*": "[^/]*", "?": "[^/]"}
+    parts = ["".join(wild.get(t) or re.escape(t) for t in re.split(r"(\*\*|\*|\?)", p)) for p in patterns]
+    return re.compile("|".join(parts) if parts else r"(?!)")
 
 
 def sha(path):
@@ -29,7 +35,7 @@ def main(baseline_path, mount):
     with open(baseline_path) as f:
         data = json.load(f)
     entries = data["entries"]
-    excluded = re.compile("|".join(fnmatch.translate(x) for x in data.get("exclude", [])) or r"(?!)")
+    excluded = globs(data["exclude"])
     mount = mount.rstrip("/")
     found = 0
 
@@ -54,7 +60,7 @@ def main(baseline_path, mount):
         if is_dir:
             for name in sorted(os.listdir(mount + path)):
                 child = path.rstrip("/") + "/" + name
-                if child not in entries and not excluded.match(child):
+                if child not in entries and not excluded.fullmatch(child):
                     report("nowy-plik", child)
         elif stat.S_ISLNK(st.st_mode):
             if os.readlink(mount + path) != e.get("l"):

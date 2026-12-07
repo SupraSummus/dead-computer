@@ -151,12 +151,12 @@ Przegląd od strony obrony dołożył sprawdzenia, których te cztery luki nie o
 
 | Czego nadzorca nie widział | Sprawdzenie |
 |---|---|
-| Strażnik sam mówił, kim jest | `straznik-bez-procesu`: inny strażnik musi widzieć jego proces z kodem strażnika; `straznik-podmieniony`: pid podany przez rodzica musi się zgadzać z tym, który zgłasza potomek |
+| Strażnik sam mówił, kim jest | Linia i procesy z kodem strażnika mają być tym samym zbiorem, a mówi o tym inny strażnik: `straznik-martwy`, `straznik-bez-procesu`, `falszywy-straznik` |
 | Proces mógł pokazywać cudzy plik wykonywalny | `proces-przebrany`: plik z `/proc/PID/exe` musi być w pamięci procesu |
 | Kod w pamięci bez pliku | `kod-bez-pliku` |
 | Usługa uruchomiona ponownie z innym środowiskiem | `proces-zrestartowany`; strażnicy działają z `python3 -I` |
 | Usługa przeniesiona do własnej przestrzeni montowań albo innego korzenia | przestrzeń i korzeń są częścią tego, po czym poznajemy proces |
-| Montowanie na pilnowanej ścieżce | `nowe-montowanie`, a pominięcie drogi odczytu poza `skip_ok` to `odczyt-pominiety` |
+| Montowanie na pilnowanej ścieżce | `nowe-montowanie`; odczyt, którego nie da się wykonać zadaną drogą, to `plik-nieczytelny` |
 | Gniazda UDP, surowe i pakietowe | są we wzorcu razem z nasłuchem TCP |
 | Jednostki systemd, reguły udev i tmpfiles w `/run` | te katalogi są we wzorcu, także wtedy, gdy jeszcze nie istnieją |
 | `binfmt_misc`, skażenie jądra, `uevent_helper` | są w pilnowanym stanie jądra |
@@ -176,8 +176,6 @@ To, co po łatkach i przeglądzie zostaje otwarte:
 
 - kod bez pliku: `python3 -c`, skrypt ze standardowego wejścia, pętla w powłoce; lista
   pomiarów go nie widzi, bo interpreter jest znany,
-- proces, którego wątek główny się zakończył, nie ma `/proc/PID/exe` i jest pomijany jak
-  wątek jądra,
 - biblioteki zmapowane przez strażnika leżą na dysku: zapis do nich w miejscu zmienia
   działający kod, dopóki strażnik jest programem w Pythonie,
 - przerwa między zamknięciem systemu a startem strażników: nikt wtedy nie pilnuje, a pierwszy
