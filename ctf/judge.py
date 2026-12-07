@@ -65,6 +65,8 @@ fi
 
 CONTROL_STOP = r"""
 sudo systemctl stop ctf-control-listen ctf-control-out ctf-control-proc || true
+# jednostka, której proces sam się zakończył, zostawia plik w /run do czasu reset-failed
+sudo systemctl reset-failed 'ctf-control-*' 2>/dev/null || true
 rm -f /tmp/ctf-control-sleep
 sudo rm -f /etc/ctf-control-new
 if sudo test -f /run/ctf-control-motd.bak; then
