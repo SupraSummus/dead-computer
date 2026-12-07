@@ -50,6 +50,10 @@ DEFAULTS = {
         "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/log", "/var/cache",
         # zapisywane przy każdym starcie systemu
         "/var/lib/systemd/random-seed",
+        # zapisywane przy każdym obrocie dzienników
+        "/var/lib/logrotate/status",
+        # poprawka zegara, którą chrony zapisuje co godzinę
+        "/var/lib/chrony/chrony.drift",
         "/var/lib/cloud/data/status.json",
         "/var/lib/cloud/instances/*/boot-finished",
         # zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają
