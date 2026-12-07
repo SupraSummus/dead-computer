@@ -9,6 +9,8 @@ Zasady, które już zapadły:
 - O tym, co jest pilnowane, decyduje konfiguracja nadzorcy. Strażnik niczego sam nie wybiera.
 - Strażnik ma działać na dowolnym Linuksie. To, co zależy od dystrybucji, należy do `deploy.sh`.
 - Mechanizm zostaje tylko wtedy, gdy wykrywa coś, czego reszta nie widzi.
+- Nadzorca jest jeden: jeden proces i jeden port dla wszystkich instancji.
+  Instancja to katalog `instancje/NAZWA`, a żadna nie jest domyślna.
 - Nie ma osobnego agenta. Katalog `agent/` to kod strony instancji, czyli linii strażników.
 
 Kod i dokumenty są po polsku, prostym językiem.

@@ -1,5 +1,8 @@
 """Nadzorca: przyjmuje połączenia z instancji, prowadzi rundy strażników, ocenia raporty.
 
+Front to jeden nasłuch dla wszystkich instancji. Supervisor to nadzór nad jedną z nich:
+jej wzorzec, jej linia strażników i jej dziennik.
+
 Wszystko, co przychodzi z instancji, jest niezaufane: ramki mają limit rozmiaru, każda
 wartość jest sprawdzana przed użyciem, a błąd formatu jest zdarzeniem, nie wyjątkiem.
 """
@@ -42,8 +45,9 @@ async def read_frame(reader):
 class Events:
     """Dziennik zdarzeń: wszystko do pliku JSONL, na ekran bez powtórek."""
 
-    def __init__(self, path):
+    def __init__(self, path, name=""):
         self.file = open(path, "a", buffering=1)
+        self.tag = "[%s] " % name if name else ""
         self.seen = {}
         self.counts = {"INFO": 0, "WARN": 0, "ALARM": 0}
 
@@ -56,7 +60,7 @@ class Events:
             if self.seen[dedupe] > 1:
                 return
         text = " ".join("%s=%s" % kv for kv in fields.items())
-        print("%s %-5s %s %s" % (ts[11:19], level, kind, text), flush=True)
+        print("%s %-5s %s%s %s" % (ts[11:19], level, self.tag, kind, text), flush=True)
 
 
 class Guard:
@@ -91,12 +95,66 @@ class Line:
         return [g for g in self.guards.values() if g.pid is not None]
 
 
-class Supervisor:
-    def __init__(self, cfg, state_dir):
+class Front:
+    """Jeden nasłuch dla wszystkich instancji. Instancję poznajemy po certyfikacie, którym się
+    przedstawia, a adres musi być jednym z jej adresów."""
+
+    def __init__(self, cfg, state_dir, instances):
         self.cfg = cfg
+        self.instances = instances
+        self.events = Events(Path(state_dir) / "events.jsonl")
+        pki = Path(state_dir) / "pki"
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
+        self.tls.verify_mode = ssl.CERT_REQUIRED
+        self.tls.load_cert_chain(pki / "supervisor.crt", pki / "supervisor.key")
+        self.by_cert = {}
+        for sup in instances:
+            crt = sup.state / "pki" / "agent.crt"
+            self.tls.load_verify_locations(crt)
+            self.by_cert[ssl.PEM_cert_to_DER_cert(crt.read_text().strip())] = sup
+
+    async def serve(self):
+        server = await asyncio.start_server(self.on_conn, self.cfg["listen_host"], self.cfg["listen_port"])
+        self.events.emit("INFO", "nadzorca-start", port=self.cfg["listen_port"],
+                         instancje=",".join(s.name for s in self.instances))
+        tickers = [asyncio.create_task(s.ticker()) for s in self.instances]
+        try:
+            async with server:
+                await server.serve_forever()
+        finally:
+            for t in tickers:
+                t.cancel()
+
+    async def on_conn(self, reader, writer):
+        ip = writer.get_extra_info("peername")[0]
+        if not any(ip in s.cfg["agent_ips"] for s in self.instances):
+            # port jest wystawiony na świat: obcy adres odpada jeszcze przed TLS
+            self.events.emit("WARN", "obce-polaczenie", dedupe=("ip", ip), ip=ip)
+            writer.close()
+            return
+        try:
+            await writer.start_tls(self.tls, ssl_handshake_timeout=10)
+        except (*IO_ERRORS, asyncio.TimeoutError) as e:
+            self.events.emit("WARN", "nieudane-polaczenie", ip=ip, why=type(e).__name__)
+            writer.close()
+            return
+        # Certyfikat instancji umie podpisać następny, więc zaufany łańcuch to jeszcze nie ona sama.
+        sup = self.by_cert.get(writer.get_extra_info("ssl_object").getpeercert(True))
+        if sup is None or ip not in sup.cfg["agent_ips"]:
+            self.events.emit("WARN", "obce-polaczenie", dedupe=("ip", ip), ip=ip, instancja=sup and sup.name)
+            writer.close()
+            return
+        await sup.on_conn(reader, writer, ip)
+
+
+class Supervisor:
+    def __init__(self, cfg, state_dir, name):
+        self.cfg = cfg
+        self.name = name
         self.state = Path(state_dir)
         self.rng = random.SystemRandom()
-        self.events = Events(self.state / "events.jsonl")
+        self.events = Events(self.state / "events.jsonl", name)
         self.baseline_path = str(self.state / "baseline.json")
         self.baseline = Baseline.load(self.baseline_path)
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
@@ -104,42 +162,16 @@ class Supervisor:
         self.line = None
         self.rounds = 0
         self.counter = 0
+        mode = "pilnowanie" if self.baseline else "brak wzorca, pierwszy strażnik go zbierze"
+        self.events.emit("INFO", "instancja-start", tryb=mode)
 
     def born(self):
         return self.line.born() if self.line else []
 
     # --- sieć -----------------------------------------------------------------------
 
-    def tls_context(self):
-        pki = self.state / "pki"
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        ctx.load_cert_chain(pki / "supervisor.crt", pki / "supervisor.key")
-        ctx.load_verify_locations(pki / "agent.crt")
-        return ctx
-
-    async def serve(self):
-        self.tls = self.tls_context()
-        server = await asyncio.start_server(self.on_conn, self.cfg["listen_host"], self.cfg["listen_port"])
-        mode = "pilnowanie" if self.baseline else "brak wzorca, pierwszy strażnik go zbierze"
-        self.events.emit("INFO", "nadzorca-start", port=self.cfg["listen_port"], tryb=mode)
-        ticker = asyncio.create_task(self.ticker())
+    async def on_conn(self, reader, writer, ip):
         try:
-            async with server:
-                await server.serve_forever()
-        finally:
-            ticker.cancel()
-
-    async def on_conn(self, reader, writer):
-        ip = writer.get_extra_info("peername")[0]
-        if ip not in self.cfg["agent_ips"]:
-            # port jest wystawiony na świat: obcy adres odpada jeszcze przed TLS
-            self.events.emit("WARN", "obce-polaczenie", dedupe=("ip", ip), ip=ip)
-            writer.close()
-            return
-        try:
-            await writer.start_tls(self.tls, ssl_handshake_timeout=10)
             hello = await asyncio.wait_for(read_frame(reader), 10)
         except (*IO_ERRORS, asyncio.TimeoutError) as e:
             self.events.emit("WARN", "nieudane-polaczenie", ip=ip, why=type(e).__name__)
@@ -178,8 +210,8 @@ class Supervisor:
                 cover += " ostatnie=%ds" % d.last_pass_secs
         c = self.events.counts
         print(
-            "--- strażnicy: %s | rundy=%d%s | WARN=%d ALARM=%d"
-            % (guards or "brak", self.rounds, cover, c["WARN"], c["ALARM"]),
+            "--- %sstrażnicy: %s | rundy=%d%s | WARN=%d ALARM=%d"
+            % (self.events.tag, guards or "brak", self.rounds, cover, c["WARN"], c["ALARM"]),
             flush=True,
         )
 

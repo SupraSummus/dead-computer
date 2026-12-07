@@ -7,9 +7,13 @@ od razu, a w systemie nie ma specjalnie wstawionych dziur.
 ## Role
 
 - **Atakujący**: osobny agent z kluczem SSH do konta z `sudo`. Zna całe repo poza
-  `state/` i `config.json`. Instrukcja dla niego jest w [ATAKUJACY.md](ATAKUJACY.md).
+  `state/`, `instancje/` i `config.json`. Instrukcja dla niego jest w [ATAKUJACY.md](ATAKUJACY.md).
 - **Nadzorca**: zwykłe `python3 supervisor/main.py serve`, bez zmian na czas gry.
 - **Sędzia**: człowiek z `ctf/judge.py` na maszynie nadzorcy.
+
+Nadzorca pilnuje wielu instancji naraz, a gra toczy się na jednej.
+Instancja to katalog `instancje/NAZWA` (wzór: `instancje.example/`).
+`deploy.sh` i sędzia biorą ją ze zmiennej `INSTANCJA`: ustaw ją przed poleceniami poniżej.
 
 ## Flagi
 

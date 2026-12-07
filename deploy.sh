@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Przygotowuje instancję, wgrywa agenta i (re)startuje jego usługę. Ustawienia bierze
-# z config.json. Każdy krok można powtarzać: bez zmian w repo nie zmienia nic na instancji.
+# Przygotowuje instancję, wgrywa strażników i (re)startuje ich usługę. Instancję wskazuje
+# zmienna INSTANCJA (katalog instancje/NAZWA). Każdy krok można powtarzać: bez zmian w repo
+# nie zmienia nic na instancji.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-cfg() { python3 -c 'import json,sys; print(json.load(open("config.json"))[sys.argv[1]])' "$1"; }
+cfg() { python3 supervisor/main.py cfg "$1"; }
 TARGET=$(cfg ssh_target)
 HOST=$(cfg public_host)
 PORT=$(cfg listen_port)
 SSH=(ssh -i "$(cfg ssh_key)" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(cfg ssh_known_hosts)")
 
 tar -cf - \
-  -C agent common.py observe.py guard.py policy.json ima-policy guardian-agent.service \
-  -C ../state/pki agent.key agent.crt supervisor.crt |
+  -C "$PWD/agent" common.py observe.py guard.py policy.json ima-policy guardian-agent.service \
+  -C "$PWD/instancje/$INSTANCJA/state/pki" agent.key agent.crt \
+  -C "$PWD/state/pki" supervisor.crt |
   "${SSH[@]}" "$TARGET" "
     set -e
     T=\$(mktemp -d)

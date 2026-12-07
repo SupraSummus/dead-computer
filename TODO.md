@@ -5,13 +5,22 @@ Tu jest tylko praca do wykonania.
 
 ## Najpierw: sprawdzić na prawdziwej instancji
 
-Sprawdzone na Debianie 13 z jądrem 6.12 (próba na sucho z restartem, bez niewyjaśnionych alarmów):
+Sprawdzone na Debianie 13 z jądrem 6.12, u dwóch dostawców (próba na sucho z restartem, bez niewyjaśnionych alarmów):
 wdrożenie i nowy wzorzec, usługa pod systemd, ładowanie polityki IMA, format `ima-sig` z sha256,
 zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs.
 
-- Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho.
+- Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho i kilka godzin ciszy.
 - Test parsera `observe._ima_entry` na wierszach z prawdziwej listy pomiarów.
 - IMA na starszym jądrze: tam katalog i plik listy nie są dowiązaniami, a polityka może się ładować inaczej.
+
+## Porządki
+
+- Ustawienie instancji zastępuje całą listę, więc wyjątek jednej dystrybucji trafia dziś do domyślnego `exclude`.
+  Instancja powinna móc dopisać własne wyjątki.
+- Na jądrze bez zapisywalnej polityki IMA plik `ima/policy` znika po pierwszym załadowaniu.
+  Każdy następny start usługi zostawia wtedy w dzienniku błąd, który nic nie znaczy.
+- Certyfikat pierwszej instancji ma nazwę sprzed wielu instancji (`guardian-agent`).
+  Wymiana wymaga nowego wdrożenia i wzorca.
 
 ## Proste sprawdzenia do dopisania
 

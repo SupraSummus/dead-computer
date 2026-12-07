@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Nadzorca.
+"""Nadzorca: jeden proces i jeden port dla wszystkich instancji.
 
-    python3 supervisor/main.py pki      # certyfikaty obu stron do state/pki/
-    ./deploy.sh                         # agent na instancję
-    python3 supervisor/main.py serve    # nasłuch; bez wzorca najpierw go zbiera
+    python3 supervisor/main.py pki              # certyfikat nadzorcy i każdej instancji
+    INSTANCJA=nazwa ./deploy.sh                 # strażnicy na instancję
+    python3 supervisor/main.py serve            # nasłuch; instancja bez wzorca najpierw go zbiera
 
 Wymagania wobec instancji: Linux 5.6 lub nowszy (openat2) i Python 3. Reszta jest
 ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`.
 
-Ustawienia są w config.json (wzór: config.example.json). Wzorzec, klucze i dziennik
-zdarzeń leżą w state/. Nowy wzorzec: usuń state/baseline.json i uruchom serve.
+Instancja to katalog instancje/NAZWA z własnym config.json i state/ (wzorzec, dziennik
+zdarzeń, certyfikat strażników). W config.json w repo są ustawienia wspólne: adres i port
+nadzorcy oraz wszystko, co ma być takie samo dla każdej instancji. Ustawienie instancji
+ma pierwszeństwo. Wzory: config.example.json i instancje.example/.
+
+Nowy wzorzec: usuń instancje/NAZWA/state/baseline.json i uruchom serve.
 Wzorzec zbieraj na systemie, który działa dłużej niż `proc_age`: młodsze procesy do niego
 nie wchodzą.
 """
@@ -23,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = ROOT / "state"
+INSTANCES = ROOT / "instancje"
 
 DEFAULTS = {
     "listen_host": "0.0.0.0",
@@ -89,37 +94,59 @@ DEFAULTS = {
 }
 
 
-def load_config():
+def instances():
+    return sorted(d for d in INSTANCES.iterdir() if (d / "config.json").exists()) if INSTANCES.is_dir() else []
+
+
+def instance_home():
+    """Katalog instancji, na której pracują deploy.sh i sędzia."""
+    home = INSTANCES / os.environ.get("INSTANCJA", "")
+    if not (home / "config.json").is_file():
+        sys.exit("podaj instancję: INSTANCJA=nazwa (katalog instancje/NAZWA z config.json)")
+    return home
+
+
+def load_config(home=None):
     cfg = dict(DEFAULTS)
-    with open(ROOT / "config.json") as f:
-        cfg.update(json.load(f))
+    for d in (ROOT, home):
+        if d and (d / "config.json").exists():
+            with open(d / "config.json") as f:
+                cfg.update(json.load(f))
     return cfg
 
 
-def cmd_pki():
-    pki = STATE / "pki"
+def make_cert(pki, name, cn):
     pki.mkdir(parents=True, exist_ok=True)
     os.chmod(pki, 0o700)
-    for name in ("supervisor", "agent"):
-        key, crt = pki / (name + ".key"), pki / (name + ".crt")
-        if key.exists():
-            print("jest już:", key)
-            continue
-        subprocess.run(
-            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-             "-days", "3650", "-subj", "/CN=guardian-" + name, "-keyout", str(key), "-out", str(crt)],
-            check=True, stderr=subprocess.DEVNULL,
-        )
-        os.chmod(key, 0o600)
-        print("utworzono:", key)
+    key, crt = pki / (name + ".key"), pki / (name + ".crt")
+    if key.exists():
+        print("jest już:", key)
+        return
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+         "-days", "3650", "-subj", "/CN=" + cn, "-keyout", str(key), "-out", str(crt)],
+        check=True, stderr=subprocess.DEVNULL,
+    )
+    os.chmod(key, 0o600)
+    print("utworzono:", key)
+
+
+def cmd_pki():
+    # Każdy certyfikat ma własną nazwę: po niej TLS szuka go wśród zaufanych.
+    make_cert(STATE / "pki", "supervisor", "guardian-supervisor")
+    for d in instances():
+        make_cert(d / "state" / "pki", "agent", "guardian-agent-" + d.name)
 
 
 def cmd_serve():
-    from core import Supervisor
+    from core import Front, Supervisor
 
-    STATE.mkdir(exist_ok=True)
+    homes = instances()
+    if not homes:
+        sys.exit("brak instancji: utwórz instancje/NAZWA/config.json")
+    sups = [Supervisor(load_config(d), d / "state", d.name) for d in homes]
     try:
-        asyncio.run(Supervisor(load_config(), STATE).serve())
+        asyncio.run(Front(load_config(), STATE, sups).serve())
     except KeyboardInterrupt:
         pass
 
@@ -130,5 +157,7 @@ if __name__ == "__main__":
         cmd_pki()
     elif cmd == "serve":
         cmd_serve()
+    elif cmd == "cfg":  # dla deploy.sh: jedno ustawienie instancji
+        print(load_config(instance_home())[sys.argv[2]])
     else:
         sys.exit(__doc__)

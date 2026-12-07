@@ -12,12 +12,13 @@
     python3 ctf/judge.py baseline ŚCIEŻKA     # co wzorzec wie o pliku
     python3 ctf/judge.py report [DZIENNIK]    # oś czasu i werdykt; DZIENNIK to zapis atakującego
 
-Połączenie z instancją bierze z config.json, tak jak deploy.sh. Stan gry leży w state/ctf/.
+Instancję wskazuje zmienna INSTANCJA, tak jak w deploy.sh. Stan gry leży w jej state/ctf/.
 """
 
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -26,7 +27,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
+sys.path.insert(0, str(ROOT / "supervisor"))
+import main as supervisor  # noqa: E402
+
+HOME = supervisor.instance_home()
+STATE = HOME / "state"
 CTF = STATE / "ctf"
 LOG = CTF / "judge.jsonl"
 ORIG = CTF / "authorized_keys.orig"
@@ -89,8 +94,7 @@ CONTROL_CHECKS = (
 
 
 def config():
-    with open(ROOT / "config.json") as f:
-        return json.load(f)
+    return supervisor.load_config(HOME)
 
 
 def ssh(script, stdin="", check=True, timeout=120):

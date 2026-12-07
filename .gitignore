@@ -1,5 +1,6 @@
 .ssh/
 .env
 state/
-config.json
+/config.json
 __pycache__/
+instancje/
