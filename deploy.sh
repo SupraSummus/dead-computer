@@ -26,7 +26,8 @@ tar -cf - \
     # bez restartu, a restart nadzorca widzi.
     echo 'kernel.yama.ptrace_scope = 3' | sudo install -m 644 /dev/stdin /etc/sysctl.d/90-guardian.conf
     sudo sysctl -q -p /etc/sysctl.d/90-guardian.conf
-    G=/etc/default/grub.d/90-guardian.cfg
+    # Nazwa ma być ostatnia w katalogu: pliki dostawcy potrafią ustawiać tę zmienną od zera.
+    G=/etc/default/grub.d/zz-guardian.cfg
     L='GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX lockdown=confidentiality\"'
     if [ \"\$(cat \$G 2>/dev/null)\" != \"\$L\" ]; then
       echo \"\$L\" | sudo install -m 644 /dev/stdin \$G
@@ -38,7 +39,6 @@ tar -cf - \
     sudo install -d -m 755 /opt/guardian
     sudo install -d -m 700 /etc/guardian
     sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py /opt/guardian/
-    sudo rm -f /opt/guardian/agent.py
     sudo install -m 600 \$T/agent.key \$T/agent.crt \$T/supervisor.crt \$T/policy.json \$T/ima-policy /etc/guardian/
     echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin /etc/guardian/agent.json
     sudo install -m 644 \$T/guardian-agent.service /etc/systemd/system/
