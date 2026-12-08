@@ -7,11 +7,16 @@ Tu jest tylko praca do wykonania.
 
 Sprawdzone na Debianie 13 z jądrem 6.12, u dwóch dostawców (próba na sucho z restartem, bez niewyjaśnionych alarmów):
 wdrożenie i nowy wzorzec, usługa pod systemd, ładowanie polityki IMA, format `ima-sig` z sha256,
-zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs.
+zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs,
+przypięcie pamięci strażnika przy blokadzie jądra (`mlock=True` we wzorcu).
 
 - Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho i kilka godzin ciszy.
 - Test parsera `ima_entry` (`agent/src/observe.rs`) na wierszach z prawdziwej listy pomiarów.
 - Czyny procesów (`deeds`): doba kalibracji i lista `deed_known` dla zdrowego Debiana.
+  Pierwsze 40 minut na Debianie 13 bez ruchu: 11 różnych czynów, wszystkie od połączeń i logowań SSH,
+  żadnego zapisu do pliku we wzorcu, żadnego zgubionego zapisu, około 6 wierszy audytu na minutę w dzienniku jądra.
+  Każde połączenie SSH, także nieudane, to `exec` i `socket inet6 dgram` programów `sshd-session` i `sshd-auth`.
+  Zadania dobowe (logrotate, apt, tmpfiles) jeszcze się w tym czasie nie odezwały.
   Sprawdzić, ile zapisów do plików robi zdrowy system poza `exclude` i czy strażnik nadąża z odczytem.
   `/run` ma w środku korzenie wzorca, więc jądro zapisuje tam wszystko, a odsiewa dopiero nadzorca.
   Sprawdzić przy tym, czy zapisy audytu w dzienniku jądra nie zalewają `/var/log`.
@@ -22,7 +27,6 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 - `audit_lock`: nie było jak sprawdzić w teście, bo zamknięcia nie cofa nic poza restartem.
   Sprawdzić, czy po restarcie usługi strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
 - `hold_max`: doba kalibracji. Hiperwizor i gubione pakiety też wstrzymują, więc próg wynika z pomiaru.
-- Przypięcie pamięci strażnika na jądrze z blokadą: sprawdzić `mlock=True` we wzorcu.
 - Numery wywołań dla programów 32-bitowych na ARM w `CALLS` są spisane z pamięci, bez nagłówków jądra pod ręką.
 - IMA na starszym jądrze: tam katalog i plik listy nie są dowiązaniami, a polityka może się ładować inaczej.
 
