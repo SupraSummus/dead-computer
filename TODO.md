@@ -11,9 +11,16 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 
 - Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho i kilka godzin ciszy.
 - Test parsera `observe._ima_entry` na wierszach z prawdziwej listy pomiarów.
-- Narodziny procesów (`births`): doba kalibracji i lista `birth_known` dla zdrowego Debiana.
+- Czyny procesów (`deeds`): doba kalibracji i lista `deed_known` dla zdrowego Debiana.
+  Sprawdzić, ile zapisów do plików robi zdrowy system poza `exclude` i czy strażnik nadąża z odczytem.
+  `/run` ma w środku korzenie wzorca, więc jądro zapisuje tam wszystko, a odsiewa dopiero nadzorca.
   Sprawdzić przy tym, czy zapisy audytu w dzienniku jądra nie zalewają `/var/log`.
-- Wyjaśnienia narodzin w `ctf/judge.py` nie były próbowane na prawdziwej grze.
+- Wyjaśnienia czynów w `ctf/judge.py` nie były próbowane na prawdziwej grze.
+- `audit_lock`: nie było jak sprawdzić w teście, bo zamknięcia nie cofa nic poza restartem.
+  Sprawdzić, czy po restarcie usługi strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
+- `hold_max`: doba kalibracji. Hiperwizor i gubione pakiety też wstrzymują, więc próg wynika z pomiaru.
+- Przypięcie pamięci strażnika na jądrze z blokadą: sprawdzić `mlock=True` we wzorcu.
+- Numery wywołań dla programów 32-bitowych na ARM w `CALLS` są spisane z pamięci, bez nagłówków jądra pod ręką.
 - IMA na starszym jądrze: tam katalog i plik listy nie są dowiązaniami, a polityka może się ładować inaczej.
 
 ## Porządki
@@ -26,9 +33,12 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
   Wymiana wymaga nowego wdrożenia i wzorca.
 - Lista luk „zostaje otwarte” w `ctf/README.md` powtarza punkty stąd.
   Opis luki zostawić w jednym miejscu, a w drugim odesłać.
-- Politykę IMA ładuje usługa, zawsze, a zapis narodzin włącza strażnik, gdy nadzorca o to poprosi.
+- Politykę IMA ładuje usługa, zawsze, a zapis czynów włącza strażnik, gdy nadzorca o to poprosi.
   Wybrać jedną drogę dla obu.
-- Gdy `births` przejdzie kalibrację: sprawdzić, czy ocena wiersza poleceń po `proc_age` wykrywa jeszcze coś, czego narodziny nie widzą.
+- Gdy `deeds` przejdzie kalibrację: sprawdzić, czy próbki wykrywają jeszcze coś, czego czyny nie widzą.
+  Dotyczy oceny wiersza poleceń po `proc_age` oraz próbek połączeń, nasłuchów, montowań i modułów.
+- Zdarzenia na ekranie nadzorcy są zwijane po ścieżce, a przy czynie to plik wykonywalny: kolejne czyny tego samego programu widać tylko w `events.jsonl`.
+- `check_conns` uznaje za przychodzące każde połączenie z portu nasłuchu, bez patrzenia na adres lokalny.
 - Test linii działa bez roota, więc strażnicy nie widzą w nim wierszy poleceń innych strażników.
   To, że cudza linia nie jest fałszywym strażnikiem, sprawdza dziś tylko prawdziwa instancja.
 
@@ -43,6 +53,9 @@ Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorc
 - Nadzorca na instancji nie ma własnej ochrony.
   Root tej instancji może czytać i zmieniać jego pamięć i pliki, a sąsiad widzi z tego tylko zmianę plików.
 - Próba na sucho z sędzią przy kilku liniach na instancji.
+- Reguły audytu są jedne na całe jądro, a każda linia prosi o swoje.
+  Nadzorcy z różnymi `deeds`, `roots` albo `exclude` zmieniają sobie nawzajem stan jądra ze wzorca, a `audit_lock` pierwszego nie wpuści reguł drugiego.
+- Połączenie strażnika cudzej linii z jego nadzorcą jest dla pozostałych czynem `socket`, którego nie da się wąsko wyjaśnić.
 
 ## Proste sprawdzenia do dopisania
 
@@ -62,8 +75,9 @@ Skąd ta lista: [trzy warunki ochrony od środka](docs/pomysly.md#od-środka-trz
 
 - Strażnik jako jeden statyczny program zamiast Pythona, po narodzinach niezależny od dysku.
   Dziś jego biblioteki leżą na dysku i zapis do nich w miejscu zmienia działający kod.
-- Zapis do plików jako zdarzenie, tak jak narodziny procesów.
-  Dziś zmianę widać dopiero, gdy talia dojdzie do pliku.
+- Otwarcie urządzenia blokowego jako czyn: zapis prosto na dysk omija dziś i wzorzec, i zapisy jądra.
+- Klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
+  Ma sens dopiero ze statycznym programem: Python kopiuje klucz po stercie.
 - Obserwacja stanu PID 1: jednostki i timery, które systemd trzyma w pamięci, oraz to, co uruchomi przy zamykaniu.
 - Ciągłość przez restart: następne jądro i obraz startowy wczytane i zmierzone przez żywe jądro (kexec), ze strażnikiem, który rusza przed zamontowaniem dysku.
   Nie sprawdzone: czy jądro pod blokadą przyjmie kexec i jak przekazać klucz zapadki.
