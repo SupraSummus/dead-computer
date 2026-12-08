@@ -14,8 +14,10 @@ Dwie maszyny. **Nadzorca** to komputer, któremu ufamy. **Instancja** to żywy s
 któremu nie ufamy: zakładamy, że ktoś mógł go przejąć. Na instancji działa **agent**,
 czyli przyczółek nadzorcy. W kodzie agentem jest linia strażników: osobnego programu nie ma.
 
-Instancja sama dzwoni do nadzorcy, jednym szyfrowanym połączeniem TCP z certyfikatami
-przypiętymi po obu stronach. Rozważany był tunel WireGuard, ale daje on całą sieć IP
+Instancja sama dzwoni do nadzorcy, jednym szyfrowanym połączeniem TCP.
+Było to TLS z certyfikatami przypiętymi po obu stronach.
+Dziś jest własna wymiana kluczy, opisana w `agent/common.py`: strażnik ma być małym programem bez biblioteki TLS.
+Rozważany był tunel WireGuard, ale daje on całą sieć IP
 między maszynami, a niezaufana strona powinna dostać jeden port i jeden protokół.
 
 Kierunek połączenia rozstrzyga coś innego niż liczba otwartych portów:
@@ -208,6 +210,25 @@ Zostaje brama narodzin: każde uruchomienie programu musi być wyjaśnione, tak 
 Wszystkie trzy warunki stoją na blokadzie jądra.
 Kto ją obejdzie, ten okłamie świadka u źródła, i od środka tego nie widać.
 
+### Przekazanie klucza przez restart
+
+Trzeci warunek jest dziś niespełniony i to jest najsłabsze miejsce całości.
+Przy zamykaniu strażnicy giną pierwsi, a to, co rusza po nich, zapisuje dysk bez świadka.
+Nowa linia rodzi się z tego dysku, a nadzorca widzi tylko `linia-przerwana`, tak samo jak po zwykłym restarcie.
+
+Pomysł: strażnik umiera ostatni i rodzi się pierwszy, a klucz przechodzi przez dysk w chwili, gdy nikt inny nie żyje.
+
+- Na końcu zamykania strażnik sprawdza, że poza nim i PID 1 nie ma żadnego procesu, a jądro, obraz startowy i kod startowy zgadzają się ze wzorcem.
+  Dopiero wtedy zapisuje następny klucz zapadki na dysk.
+- Pierwszy strażnik rusza z obrazu startowego, zanim cokolwiek z dysku się wykona.
+  Czyta klucz, kasuje go i łączy się nim z nadzorcą, więc linia trwa dalej.
+- Restart bez przekazania nadal zrywa linię.
+  Taki alarm nie ma już niewinnego wyjaśnienia poza awarią.
+
+Granice: sprawdzenie „jestem sam” wykonuje jądro, więc pomysł stoi na blokadzie jak reszta.
+Klucz leży na dysku, gdy maszyna jest wyłączona, a awaria zasilania zawsze zrywa linię.
+Kolejność pracy jest w [TODO.md](../TODO.md#plan-strażnik-w-ruście-i-ciągłość-przez-restart).
+
 ## Co z tego jest zbudowane
 
 | Pomysł | Stan |
@@ -215,7 +236,7 @@ Kto ją obejdzie, ten okłamie świadka u źródła, i od środka tego nie wida�
 | Wzorzec u nadzorcy | Jest. Obejmuje cały dysk z jawną listą wyjątków. Zbiera go pierwszy strażnik z samej instancji, więc to zaufanie przy pierwszym użyciu. |
 | Porównanie z paczkami dystrybucji | Brak. |
 | Wąski protokół i polityka ścieżek | Jest. |
-| Zapadka | Jest, osobna dla każdego strażnika. Przetrwa zerwanie połączenia, nie przetrwa restartu nadzorcy. Każde połączenie strażnika wymaga dowodu znajomości klucza, sam certyfikat nie wystarcza. |
+| Zapadka | Jest, osobna dla każdego strażnika. Przetrwa zerwanie połączenia, nie przetrwa restartu nadzorcy. Każde połączenie strażnika jest szyfrowane kluczem z jego pamięci, sam klucz instancji z dysku nie wystarcza. |
 | Fabryka | Zostało z niej losowanie rund: które pliki, którą z dwóch dróg odczytu, jakie sprawdzenia. Strażnicy są jednakowi. Wymiana pokoleń i droga przez debugfs zostały usunięte: po przejściu na dziedziczenie kodu nie wykrywały niczego, czego nie widzi reszta. |
 | Strażnik rodzi strażnika | Jest. Z plików instancji powstaje tylko pierwszy strażnik linii. Następni są kopiami żywych, z kluczem wyliczonym z klucza rodzica, i niczego nie czytają przy tym z dysku. Rodzą się, gdy brakuje do zadanej liczby. Nowy początek linii jest alarmem. Osobnego agenta nie ma. |
 | Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |

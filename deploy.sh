@@ -20,8 +20,8 @@ SSH=(ssh -i "$(cfg ssh_key)" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(cfg 
 
 tar -cf - \
   -C "$PWD/agent" common.py observe.py guard.py policy.json ima-policy guardian@.service \
-  -C "$NADZORCA/instancje/$INSTANCJA/state/pki" agent.key agent.crt \
-  -C "$NADZORCA/state/pki" supervisor.crt |
+  -C "$NADZORCA/instancje/$INSTANCJA/state/keys" instance.key \
+  -C "$NADZORCA/state/keys" supervisor.pub |
   "${SSH[@]}" "$TARGET" "
     set -e
     T=\$(mktemp -d)
@@ -45,10 +45,13 @@ tar -cf - \
     grep -q '\[confidentiality\]' /sys/kernel/security/lockdown ||
       echo confidentiality | sudo tee /sys/kernel/security/lockdown >/dev/null
 
+    # Szyfr połączenia strażnika. Potrzebne, dopóki strażnik jest programem w Pythonie.
+    python3 -c 'import cryptography' 2>/dev/null || sudo apt-get install -y -q python3-cryptography >/dev/null
+
     sudo install -d -m 755 $DIR
     sudo install -d -m 700 $ETC
     sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py $DIR/
-    sudo install -m 600 \$T/agent.key \$T/agent.crt \$T/supervisor.crt \$T/policy.json \$T/ima-policy $ETC/
+    sudo install -m 600 \$T/instance.key \$T/supervisor.pub \$T/policy.json \$T/ima-policy $ETC/
     echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin $ETC/agent.json
     sudo install -m 644 \$T/guardian@.service /etc/systemd/system/
     rm -rf \$T

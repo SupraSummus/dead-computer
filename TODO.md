@@ -15,6 +15,7 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
   Sprawdzić, ile zapisów do plików robi zdrowy system poza `exclude` i czy strażnik nadąża z odczytem.
   `/run` ma w środku korzenie wzorca, więc jądro zapisuje tam wszystko, a odsiewa dopiero nadzorca.
   Sprawdzić przy tym, czy zapisy audytu w dzienniku jądra nie zalewają `/var/log`.
+- Protokół bez TLS: działał dotąd tylko w teście na jednej maszynie.
 - Wyjaśnienia czynów w `ctf/judge.py` nie były próbowane na prawdziwej grze.
 - `audit_lock`: nie było jak sprawdzić w teście, bo zamknięcia nie cofa nic poza restartem.
   Sprawdzić, czy po restarcie usługi strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
@@ -29,8 +30,6 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
   Instancja powinna móc dopisać własne wyjątki.
 - Na jądrze bez zapisywalnej polityki IMA plik `ima/policy` znika po pierwszym załadowaniu.
   Każdy następny start usługi zostawia wtedy w dzienniku błąd, który nic nie znaczy.
-- Certyfikat pierwszej instancji ma nazwę sprzed wielu instancji (`guardian-agent`).
-  Wymiana wymaga nowego wdrożenia i wzorca.
 - Lista luk „zostaje otwarte” w `ctf/README.md` powtarza punkty stąd.
   Opis luki zostawić w jednym miejscu, a w drugim odesłać.
 - Politykę IMA ładuje usługa, zawsze, a zapis czynów włącza strażnik, gdy nadzorca o to poprosi.
@@ -69,18 +68,39 @@ Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorc
 - Wywołania x32 na x86_64 mają numery, których reguła audytu nie obejmuje.
   Debian ma je wyłączone: sprawdzić i pilnować tego ustawienia.
 
+## Plan: strażnik w Ruście i ciągłość przez restart
+
+Po co: [przekazanie klucza przez restart](docs/pomysly.md#przekazanie-klucza-przez-restart).
+Kroki idą po kolei, każdy jako osobna zmiana.
+
+Protokół bez TLS już jest (`agent/common.py`), więc strażnik nie potrzebuje biblioteki TLS.
+
+1. Strażnik w Ruście: jeden statyczny program (musl), po narodzinach niezależny od dysku.
+   Rust, a nie C, bo strażnik cały dzień parsuje dane pisane przez atakującego: zapisy audytu, `/proc`, nazwy plików.
+   Mało zależności: `libc`, X25519, ChaCha20-Poly1305, SHA-256 z HMAC.
+   Do decyzji: gotowy parser JSON czy własny, wąski.
+   Miarą są te same testy (`tests/test_line.py` uruchamia strażnika jako proces), a strażnik w Pythonie znika w tym samym kroku.
+   Razem z nim znikają `python3-cryptography` na instancji i klasa `Sealed`.
+   Przy okazji: klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
+2. Strażnik w obrazie startowym i przy końcu zamykania, z przekazaniem klucza przez dysk.
+   Budowa obrazu i sieć w nim zależą od dystrybucji, więc należą do `deploy.sh`.
+   Do sprawdzenia: jak zostać ostatnim procesem pod systemd i czy da się to zrobić bez zmiany PID 1.
+   Do sprawdzenia: kod startowy poza systemem plików musi wtedy być we wzorcu.
+
+Do decyzji: stały klucz nadzorcy w powitaniu.
+Chroni tylko przed kimś, kto zna klucz instancji i siedzi na drodze pakietów, a nie może zmienić plików strażnika.
+Taki ktoś istnieje dopiero przy kilku nadzorcach: podmianę klucza na dysku zobaczy cudza linia, a przekierowania sieci nie.
+Bez niego zostaje jeden sekret na instancję.
+
+Doba kalibracji na prawdziwej instancji została świadomie odłożona za krok 1.
+Cena: przepisane będą także próbki, które po kalibracji mogą odpaść.
+
 ## Większe
 
 Skąd ta lista: [trzy warunki ochrony od środka](docs/pomysly.md#od-środka-trzy-warunki).
 
-- Strażnik jako jeden statyczny program zamiast Pythona, po narodzinach niezależny od dysku.
-  Dziś jego biblioteki leżą na dysku i zapis do nich w miejscu zmienia działający kod.
 - Otwarcie urządzenia blokowego jako czyn: zapis prosto na dysk omija dziś i wzorzec, i zapisy jądra.
-- Klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
-  Ma sens dopiero ze statycznym programem: Python kopiuje klucz po stercie.
 - Obserwacja stanu PID 1: jednostki i timery, które systemd trzyma w pamięci, oraz to, co uruchomi przy zamykaniu.
-- Ciągłość przez restart: następne jądro i obraz startowy wczytane i zmierzone przez żywe jądro (kexec), ze strażnikiem, który rusza przed zamontowaniem dysku.
-  Nie sprawdzone: czy jądro pod blokadą przyjmie kexec i jak przekazać klucz zapadki.
 - Pomiar z zewnątrz przy każdym restarcie.
   Między zamknięciem systemu a startem strażników nikt nie pilnuje, a nowa linia powstaje z dysku.
 - IMA z podpisami nadzorcy: wymuszanie zamiast obserwacji.
