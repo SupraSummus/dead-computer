@@ -10,12 +10,14 @@ wdrożenie i nowy wzorzec, usługa pod systemd, ładowanie polityki IMA, format 
 zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs.
 
 - Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho i kilka godzin ciszy.
-- Test parsera `observe._ima_entry` na wierszach z prawdziwej listy pomiarów.
+- Test parsera `ima_entry` (`agent/src/observe.rs`) na wierszach z prawdziwej listy pomiarów.
 - Czyny procesów (`deeds`): doba kalibracji i lista `deed_known` dla zdrowego Debiana.
   Sprawdzić, ile zapisów do plików robi zdrowy system poza `exclude` i czy strażnik nadąża z odczytem.
   `/run` ma w środku korzenie wzorca, więc jądro zapisuje tam wszystko, a odsiewa dopiero nadzorca.
   Sprawdzić przy tym, czy zapisy audytu w dzienniku jądra nie zalewają `/var/log`.
-- Protokół bez TLS: działał dotąd tylko w teście na jednej maszynie.
+- Protokół bez TLS i strażnik w Ruście: działały dotąd tylko w teście na jednej maszynie (x86_64).
+  Dla aarch64 strażnik się buduje, ale nikt go nie uruchomił.
+  `deploy.sh` po tej zmianie nie przeszedł ani razu, a pliki strażnika w Pythonie zostają po nim na instancji.
 - Wyjaśnienia czynów w `ctf/judge.py` nie były próbowane na prawdziwej grze.
 - `audit_lock`: nie było jak sprawdzić w teście, bo zamknięcia nie cofa nic poza restartem.
   Sprawdzić, czy po restarcie usługi strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
@@ -38,6 +40,14 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
   Dotyczy oceny wiersza poleceń po `proc_age` oraz próbek połączeń, nasłuchów, montowań i modułów.
 - Zdarzenia na ekranie nadzorcy są zwijane po ścieżce, a przy czynie to plik wykonywalny: kolejne czyny tego samego programu widać tylko w `events.jsonl`.
 - `check_conns` uznaje za przychodzące każde połączenie z portu nasłuchu, bez patrzenia na adres lokalny.
+- Nazwa pliku spoza UTF-8 w wierszu poleceń, w mapowaniach i w zapisach audytu wychodzi ze znakiem zastępczym.
+  Dwie różne nazwy mogą więc wyglądać tak samo.
+  Nazwy z katalogów i dowiązań wychodzą dokładnie.
+- Cztery biblioteki szyfrów strażnika ciągną za sobą około dwudziestu pięciu pakietów, w tym makra używane tylko przy budowie.
+  Sprawdzić, czy da się to zawęzić.
+- Błąd w kodzie strażnika (panika) kończy proces, a nadzorca widzi martwego strażnika.
+  W Pythonie taki błąd był wynikiem zadania.
+  Sprawdzić, czy dane pisane przez atakującego potrafią tak zabijać strażników raz za razem.
 - Test linii działa bez roota, więc strażnicy nie widzą w nim wierszy poleceń innych strażników.
   To, że cudza linia nie jest fałszywym strażnikiem, sprawdza dziś tylko prawdziwa instancja.
 
@@ -68,50 +78,40 @@ Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorc
 - Wywołania x32 na x86_64 mają numery, których reguła audytu nie obejmuje.
   Debian ma je wyłączone: sprawdzić i pilnować tego ustawienia.
 
-## Plan: strażnik w Ruście i ciągłość przez restart
+## Plan: ciągłość przez restart
 
 Po co: [przekazanie klucza przez restart](docs/pomysly.md#przekazanie-klucza-przez-restart).
-Kroki idą po kolei, każdy jako osobna zmiana.
 
-Protokół bez TLS już jest (`agent/common.py`), więc strażnik nie potrzebuje biblioteki TLS.
+Strażnik jest już jednym statycznym programem w Ruście (`agent/`), więc da się go włożyć do obrazu startowego.
+Zostało z tamtego kroku: klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
 
-1. Strażnik w Ruście: jeden statyczny program (musl), po narodzinach niezależny od dysku.
-   Rust, a nie C, bo strażnik cały dzień parsuje dane pisane przez atakującego: zapisy audytu, `/proc`, nazwy plików.
-   Mało zależności: `libc`, X25519, ChaCha20-Poly1305, SHA-256 z HMAC.
-   Do decyzji: gotowy parser JSON czy własny, wąski.
-   Miarą są te same testy (`tests/test_line.py` uruchamia strażnika jako proces), a strażnik w Pythonie znika w tym samym kroku.
-   Razem z nim znikają `python3-cryptography` na instancji i klasa `Sealed`.
-   Przy okazji: klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
-2. Strażnik w obrazie startowym i przy końcu zamykania, z przekazaniem klucza przez dysk.
-   Budowa obrazu zależy od dystrybucji, więc należy do `deploy.sh`.
-   Sieć w obrazie nie jest potrzebna: strażnik przejmuje tam klucz, a łączy się, gdy system postawi sieć.
+Następny krok: strażnik w obrazie startowym i przy końcu zamykania, z przekazaniem klucza przez dysk.
+Budowa obrazu zależy od dystrybucji, więc należy do `deploy.sh`.
+Sieć w obrazie nie jest potrzebna: strażnik przejmuje tam klucz, a łączy się, gdy system postawi sieć.
 
-   Próba w maszynie wirtualnej (Ubuntu 24.04, systemd 255, initramfs-tools) pokazała, że to działa bez zmiany PID 1:
-   - Proces uruchomiony w obrazie po zamontowaniu korzenia, a przed pierwszym programem z dysku, żyje dalej pod systemd.
-     Do nowego korzenia wchodzi przez deskryptor katalogu otwarty przed przełączeniem.
-     Jego `/proc/PID/exe` wskazuje wtedy na skasowany plik z obrazu.
-   - `systemd-shutdown` nie zabija procesu, którego `argv[0]` zaczyna się od `@`.
-     Program w `/usr/lib/systemd/system-shutdown/` budzi strażnika, gdy poza nim żyje już tylko `systemd-shutdown`.
-   - Korzeń jest wtedy tylko do odczytu; strażnik przełącza go na chwilę do zapisu i zapisuje klucz.
-   - Obcy proces z nazwą od `@` też przeżywa, o ile wyszedł z grupy swojej usługi.
-     Strażnik go widzi, nie zapisuje klucza, a następny start jest początkiem linii.
+Próba w maszynie wirtualnej (Ubuntu 24.04, systemd 255, initramfs-tools) pokazała, że to działa bez zmiany PID 1:
+- Proces uruchomiony w obrazie po zamontowaniu korzenia, a przed pierwszym programem z dysku, żyje dalej pod systemd.
+  Do nowego korzenia wchodzi przez deskryptor katalogu otwarty przed przełączeniem.
+  Jego `/proc/PID/exe` wskazuje wtedy na skasowany plik z obrazu.
+- `systemd-shutdown` nie zabija procesu, którego `argv[0]` zaczyna się od `@`.
+  Program w `/usr/lib/systemd/system-shutdown/` budzi strażnika, gdy poza nim żyje już tylko `systemd-shutdown`.
+- Korzeń jest wtedy tylko do odczytu; strażnik przełącza go na chwilę do zapisu i zapisuje klucz.
+- Obcy proces z nazwą od `@` też przeżywa, o ile wyszedł z grupy swojej usługi.
+  Strażnik go widzi, nie zapisuje klucza, a następny start jest początkiem linii.
 
-   Zostaje do zrobienia:
-   - Co dokładnie strażnik sprawdza przed zapisem klucza: jądro, obraz startowy, program rozruchowy,
-     kod startowy poza systemem plików i kolejność startu w UEFI.
-   - `systemd-shutdown` uruchamia programy z tego katalogu naraz, więc strażnik musi sprawdzić, że jest tam sam,
-     i policzyć procesy jeszcze raz po sprawdzeniu plików.
-   - Wykrywanie fałszywych strażników patrzy na plik programu, a ten jest teraz skasowanym plikiem z obrazu.
-   - Dystrybucje z dracutem wracają przy zamykaniu do obrazu startowego: nie sprawdzone.
-   - Test restartu w maszynie wirtualnej jako część repo.
+Zostaje do zrobienia:
+- Co dokładnie strażnik sprawdza przed zapisem klucza.
+  Kandydaci: jądro, obraz startowy, program rozruchowy, kod startowy poza systemem plików i kolejność startu w UEFI.
+- `systemd-shutdown` uruchamia programy z tego katalogu naraz.
+  Strażnik musi więc sprawdzić, że jest tam sam, i policzyć procesy jeszcze raz po sprawdzeniu plików.
+- Wykrywanie fałszywych strażników patrzy na plik programu, a ten jest teraz skasowanym plikiem z obrazu.
+- Dystrybucje z dracutem wracają przy zamykaniu do obrazu startowego: nie sprawdzone.
+- Test restartu w maszynie wirtualnej jako część repo.
 
 Do decyzji: stały klucz nadzorcy w powitaniu.
 Chroni tylko przed kimś, kto zna klucz instancji i siedzi na drodze pakietów, a nie może zmienić plików strażnika.
 Taki ktoś istnieje dopiero przy kilku nadzorcach: podmianę klucza na dysku zobaczy cudza linia, a przekierowania sieci nie.
 Bez niego zostaje jeden sekret na instancję.
-
-Doba kalibracji na prawdziwej instancji została świadomie odłożona za krok 1.
-Cena: przepisane będą także próbki, które po kalibracji mogą odpaść.
 
 ## Większe
 

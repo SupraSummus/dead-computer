@@ -159,7 +159,7 @@ Przegląd od strony obrony dołożył sprawdzenia, których te cztery luki nie o
 | Strażnik sam mówił, kim jest | Linia i procesy z kodem strażnika mają być tym samym zbiorem, a mówi o tym inny strażnik: `straznik-martwy`, `straznik-bez-procesu`, `falszywy-straznik` |
 | Proces mógł pokazywać cudzy plik wykonywalny | `proces-przebrany`: plik z `/proc/PID/exe` musi być w pamięci procesu |
 | Kod w pamięci bez pliku | `kod-bez-pliku` |
-| Usługa uruchomiona ponownie z innym środowiskiem | `proces-zrestartowany`; strażnicy działają z `python3 -I` |
+| Usługa uruchomiona ponownie z innym środowiskiem | `proces-zrestartowany`; strażnik jest statycznym programem, więc środowisko nie podsuwa mu kodu |
 | Usługa przeniesiona do własnej przestrzeni montowań albo innego korzenia | przestrzeń i korzeń są częścią tego, po czym poznajemy proces |
 | Montowanie na pilnowanej ścieżce | `nowe-montowanie`; odczyt, którego nie da się wykonać zadaną drogą, to `plik-nieczytelny` |
 | Gniazda UDP, surowe i pakietowe | są we wzorcu razem z nasłuchem TCP |
@@ -171,7 +171,7 @@ Po analizie od strony atakującego zmieniła się budowa, a nie lista sprawdzeń
 
 | Klasa ataku | Zmiana |
 |---|---|
-| Podmiana kodu strażnika, interpretera albo bibliotek przed narodzinami nowego strażnika | Strażnik rodzi się ze strażnika: tylko pierwszy w linii powstaje z dysku, a `linia-przerwana` zgłasza każdy kolejny taki początek |
+| Podmiana pliku strażnika przed narodzinami nowego strażnika | Strażnik rodzi się ze strażnika: tylko pierwszy w linii powstaje z dysku, a `linia-przerwana` zgłasza każdy kolejny taki początek |
 | Przejęcie strumienia strażnika samym kluczem instancji z dysku, podgląd zadań rundy | Połączenie strażnika jest szyfrowane kluczem z jego pamięci: `falszywy-dowod` |
 | Drugi zestaw strażników uruchomiony z kluczem instancji | Początek linii jest jeden: każdy następny to `linia-przerwana` |
 | Montowanie albo FUSE na pilnowanej ścieżce lub na `/proc` | Odczyt względem uchwytów, bez przechodzenia przez montowania: taki odczyt kończy się błędem `EXDEV` |
@@ -195,7 +195,6 @@ To, co po łatkach i przeglądzie zostaje otwarte:
 - z `exec` w `deeds` widać chwilę uruchomienia takiego kodu, ale nie proces sprzed początku linii ani polecenia wpisane do działającego już interpretera,
 - bez `exec` w `deeds` proces żyjący krócej niż `proc_age` nie jest oceniany po wierszu poleceń,
 - stan PID 1: jednostka albo timer, które systemd trzyma tylko w pamięci, nie mają pliku ani procesu, więc widać dopiero proces, który z nich ruszy,
-- biblioteki zmapowane przez strażnika leżą na dysku: zapis do nich w miejscu zmienia działający kod, dopóki strażnik jest programem w Pythonie,
 - przerwa między zamknięciem systemu a startem strażników: przy zamykaniu strażnicy giną pierwsi, więc to, co rusza po nich, może zapisać dysk, a przy starcie posprzątać, zanim powstanie nowa linia z dysku,
 - katalogi z `exclude` są dla nadzorcy niewidoczne: plik stamtąd wymaga czegoś, co go uruchomi, a to już leży w pilnowanych miejscach,
 - bez `socket` w `deeds` połączenia są tylko próbkowane co kilka sekund, więc krótka wysyłka danych przejdzie,

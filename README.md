@@ -26,7 +26,7 @@ Znane luki: [ctf/README.md](ctf/README.md).
 | Miejsce | Co tam jest |
 |---|---|
 | `supervisor/` | nadzorca |
-| `agent/` | strona instancji: strażnicy, usługa systemd, polityka |
+| `agent/` | strona instancji: strażnik (Rust), usługa systemd, polityka |
 | `deploy.sh` | przygotowanie instancji i wgranie strażników po SSH |
 | `ctf/` | gra „zmodyfikuj system” i porównanie dysku z zewnątrz |
 | `tests/` | test całości na jednej maszynie |
@@ -36,7 +36,8 @@ Praca do zrobienia jest w [TODO.md](TODO.md).
 
 ## Uruchomienie
 
-Nadzorca potrzebuje Pythona 3 z biblioteką `cryptography`, a `deploy.sh` zakłada instancję z Debianem i GRUB-em.
+Nadzorca potrzebuje Pythona 3 z biblioteką `cryptography`.
+`deploy.sh` buduje strażnika, więc potrzebuje Rusta z celem musl dla architektury instancji (`rustup target add x86_64-unknown-linux-musl`), i zakłada instancję z Debianem i GRUB-em.
 Kroki, ustawienia i wymagania wobec instancji wypisuje:
 
 ```bash

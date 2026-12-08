@@ -1,0 +1,6 @@
+# Statyczny program łączy konsolidator z zestawu Rusta: nie trzeba kompilatora C ani dla własnej, ani dla obcej architektury.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"

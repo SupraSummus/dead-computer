@@ -5,7 +5,7 @@
     INSTANCJA=nazwa ./deploy.sh                 # linia strażników na instancję
     python3 supervisor/main.py serve            # nasłuch; instancja bez wzorca najpierw go zbiera
 
-Wymagania wobec instancji: Linux 5.6 lub nowszy (openat2) i Python 3. Reszta jest
+Wymaganie wobec instancji: Linux 5.6 lub nowszy (openat2). Reszta jest
 ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`, czyny procesów
 w `deeds`.
 
@@ -102,7 +102,7 @@ DEFAULTS = {
     "ima_ignore": [],
     # Czyny procesów: jądro zapisuje wywołania, którymi proces zmienia system, a nadzorca
     # wymaga, żeby każde było wyjaśnione. Lista nazw ze słownika strażnika: CALLS w
-    # agent/observe.py. Niepusta oznacza, że jądro instancji ma audyt: bez niego linia
+    # agent/src/audit.rs i "write". Niepusta oznacza, że jądro instancji ma audyt: bez niego linia
     # strażników nie powstanie. Ustawienia audytu należą do stanu jądra we wzorcu, więc
     # po zmianie tej listy zbierz nowy wzorzec.
     "deeds": [],
@@ -168,7 +168,6 @@ def write_key(path, text):
 
 
 def cmd_keys():
-    sys.path.insert(0, str(ROOT / "agent"))
     import common
 
     priv, pub = common.keypair()

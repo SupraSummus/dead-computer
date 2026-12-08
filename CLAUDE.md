@@ -1,6 +1,7 @@
 # Wskazówki do pracy w tym repo
 
-Test całości: `python3 -m unittest discover tests` (Linux 5.6+, biblioteka `cryptography`, kilka sekund).
+Test całości: `python3 -m unittest discover tests` (Linux 5.6+, biblioteka `cryptography`, Rust z celem musl; kilka sekund po pierwszej kompilacji).
+Test sam buduje strażnika i uruchamia jego testy (`cargo test` w `agent/`).
 Jako root test sprawdza też zapisy jądra (audyt); bez roota te testy są pomijane.
 Praca do zrobienia jest w `TODO.md`.
 

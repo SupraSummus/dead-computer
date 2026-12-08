@@ -1,4 +1,5 @@
-"""Części wspólne nadzorcy i strażnika: ramki, szyfrowane połączenie, zapadka kluczy.
+"""Protokół po stronie nadzorcy: ramki, szyfrowane połączenie, zapadka kluczy.
+Stronę strażnika ma `agent/src/wire.rs`.
 
 Protokół nie używa TLS ani certyfikatów. Połączenie zaczyna się od jawnego powitania
 z jednorazowymi kluczami X25519, a każda następna ramka jest zaszyfrowana kluczem, który
@@ -8,7 +9,6 @@ wynika z tej wymiany i z sekretu znanego obu stronom.
 import hashlib
 import hmac
 import json
-import socket
 import struct
 
 from cryptography.exceptions import InvalidTag
@@ -52,24 +52,6 @@ def parse(data):
     if not isinstance(msg, dict) or not isinstance(msg.get("t"), str):
         raise ProtocolError("ramka bez typu")
     return msg
-
-
-def send(sock, msg):
-    sock.sendall(pack(msg))
-
-
-def _read(sock, n):
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise ConnectionError("połączenie zamknięte")
-        buf += chunk
-    return bytes(buf)
-
-
-def recv(sock):
-    return parse(_read(sock, frame_len(_read(sock, 4))))
 
 
 # --- zapadka ------------------------------------------------------------------------
@@ -153,65 +135,9 @@ class Channel:
         return parse(data)
 
 
-class Link:
-    """Zaszyfrowane połączenie po stronie strażnika."""
-
-    def __init__(self, sock, channel):
-        self.sock, self.channel = sock, channel
-
-    def send(self, msg):
-        self.sock.sendall(self.channel.seal(msg))
-
-    def recv(self):
-        return self.channel.open(_read(self.sock, frame_len(_read(self.sock, 4))))
-
-    def close(self):
-        try:
-            self.sock.close()
-        except OSError:
-            pass
-
-
-class Unknown(Exception):
-    """Nadzorca nie zna tego strażnika."""
-
-
-def load_config(etc):
-    """Ustawienia linii z jej katalogu i osobno klucz instancji, potrzebny tylko pierwszemu strażnikowi."""
-    with open(etc + "/agent.json") as f:
-        cfg = json.load(f)
-    with open(etc + "/supervisor.pub") as f:
-        cfg["supervisor"] = f.read().strip()
-    with open(etc + "/instance.key") as f:
-        key = bytes.fromhex(f.read().strip())
-    cfg["line"] = line_id(key)
-    return cfg, key
-
-
 def line_id(instance_key):
     """Jawna nazwa, po której nadzorca poznaje, o którą instancję chodzi."""
     return derive(instance_key, b"line").hex()
-
-
-def connect(cfg, guard_id, secret, me, timeout=120):
-    """Połowa powitania po stronie strażnika. `guard_id` równe None to początek linii."""
-    sock = socket.create_connection((cfg["host"], cfg["port"]), timeout=15)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        priv, pub = keypair()
-        send(sock, {"t": "hello", "line": cfg["line"], "guard": guard_id, "e": pub})
-        msg = recv(sock)
-        if msg["t"] == "unknown":
-            raise Unknown()
-        e = msg.get("e")
-        dh = shared(priv, e) + shared(priv, cfg["supervisor"])
-        sock.settimeout(timeout)
-        link = Link(sock, Channel(session(secret, pub, e, dh), guard_side=True))
-        link.send({"t": "me", **me})
-        return link
-    except BaseException:
-        sock.close()
-        raise
 
 
 def answer(hello, secret, key):
