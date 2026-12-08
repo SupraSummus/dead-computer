@@ -83,9 +83,27 @@ Protokół bez TLS już jest (`agent/common.py`), więc strażnik nie potrzebuje
    Razem z nim znikają `python3-cryptography` na instancji i klasa `Sealed`.
    Przy okazji: klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
 2. Strażnik w obrazie startowym i przy końcu zamykania, z przekazaniem klucza przez dysk.
-   Budowa obrazu i sieć w nim zależą od dystrybucji, więc należą do `deploy.sh`.
-   Do sprawdzenia: jak zostać ostatnim procesem pod systemd i czy da się to zrobić bez zmiany PID 1.
-   Do sprawdzenia: kod startowy poza systemem plików musi wtedy być we wzorcu.
+   Budowa obrazu zależy od dystrybucji, więc należy do `deploy.sh`.
+   Sieć w obrazie nie jest potrzebna: strażnik przejmuje tam klucz, a łączy się, gdy system postawi sieć.
+
+   Próba w maszynie wirtualnej (Ubuntu 24.04, systemd 255, initramfs-tools) pokazała, że to działa bez zmiany PID 1:
+   - Proces uruchomiony w obrazie po zamontowaniu korzenia, a przed pierwszym programem z dysku, żyje dalej pod systemd.
+     Do nowego korzenia wchodzi przez deskryptor katalogu otwarty przed przełączeniem.
+     Jego `/proc/PID/exe` wskazuje wtedy na skasowany plik z obrazu.
+   - `systemd-shutdown` nie zabija procesu, którego `argv[0]` zaczyna się od `@`.
+     Program w `/usr/lib/systemd/system-shutdown/` budzi strażnika, gdy poza nim żyje już tylko `systemd-shutdown`.
+   - Korzeń jest wtedy tylko do odczytu; strażnik przełącza go na chwilę do zapisu i zapisuje klucz.
+   - Obcy proces z nazwą od `@` też przeżywa, o ile wyszedł z grupy swojej usługi.
+     Strażnik go widzi, nie zapisuje klucza, a następny start jest początkiem linii.
+
+   Zostaje do zrobienia:
+   - Co dokładnie strażnik sprawdza przed zapisem klucza: jądro, obraz startowy, program rozruchowy,
+     kod startowy poza systemem plików i kolejność startu w UEFI.
+   - `systemd-shutdown` uruchamia programy z tego katalogu naraz, więc strażnik musi sprawdzić, że jest tam sam,
+     i policzyć procesy jeszcze raz po sprawdzeniu plików.
+   - Wykrywanie fałszywych strażników patrzy na plik programu, a ten jest teraz skasowanym plikiem z obrazu.
+   - Dystrybucje z dracutem wracają przy zamykaniu do obrazu startowego: nie sprawdzone.
+   - Test restartu w maszynie wirtualnej jako część repo.
 
 Do decyzji: stały klucz nadzorcy w powitaniu.
 Chroni tylko przed kimś, kto zna klucz instancji i siedzi na drodze pakietów, a nie może zmienić plików strażnika.
