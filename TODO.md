@@ -32,6 +32,18 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 - Test linii działa bez roota, więc strażnicy nie widzą w nim wierszy poleceń innych strażników.
   To, że cudza linia nie jest fałszywym strażnikiem, sprawdza dziś tylko prawdziwa instancja.
 
+## Kilku nadzorców
+
+Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorcą z zewnątrz.
+
+- Alarm nadzorcy postawionego na instancji zostaje w jego dzienniku, dopóki ktoś go stamtąd nie pobierze.
+  Potrzebny jest kanał, którym alarm sam dociera do właściciela.
+- Zmiana ustawień wymaga restartu nadzorcy, a restart zrywa jego linie.
+  Pozostali nadzorcy zgłaszają wtedy `proces-zrestartowany`: słusznie, ale to szum przy każdej zmianie.
+- Nadzorca na instancji nie ma własnej ochrony.
+  Root tej instancji może czytać i zmieniać jego pamięć i pliki, a sąsiad widzi z tego tylko zmianę plików.
+- Próba na sucho z sędzią przy kilku liniach na instancji.
+
 ## Proste sprawdzenia do dopisania
 
 - Kod startowy poza systemem plików (MBR, partycja BIOS boot): nie ma go ani we wzorcu, ani w `ctf/offline.py`.

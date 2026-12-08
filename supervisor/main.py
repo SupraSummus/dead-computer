@@ -22,7 +22,8 @@ od nowa, bez przerywania linii. Wzorzec zbieraj na systemie, który działa dłu
 `proc_age`: młodsze procesy do niego nie wchodzą.
 
 Katalogiem nadzorcy (config.json, state/, instancje/) jest repo. Zmienna NADZORCA wskazuje
-inny: tak z jednej maszyny przygotowuje się nadzorców, którzy będą działać gdzie indziej.
+inny: tak z jednej maszyny przygotowuje się nadzorców, którzy będą działać gdzie indziej,
+a deploy-nadzorca.sh ich tam stawia.
 """
 
 import asyncio
@@ -63,6 +64,10 @@ DEFAULTS = {
         "/var/lib/chrony/chrony.drift",
         "/var/lib/cloud/data/status.json",
         "/var/lib/cloud/instances/*/boot-finished",
+        # nadzorca postawiony na instancji przez deploy-nadzorca.sh: jego dzienniki i wzorce
+        "/opt/nadzorca/state/events.jsonl",
+        "/opt/nadzorca/instancje/*/state/events.jsonl",
+        "/opt/nadzorca/instancje/*/state/baseline.json*",
         # Zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają.
         # Sama gwiazdka na końcu chowałaby też session-x.scope.service, a to już zwykła usługa.
         "/run/systemd/transient/session-*.scope", "/run/systemd/transient/session-*.scope.d",
@@ -185,5 +190,7 @@ if __name__ == "__main__":
         cmd_serve()
     elif cmd == "cfg":  # dla deploy.sh: jedno ustawienie instancji
         print(load_config(instance_home())[sys.argv[2]])
+    elif cmd == "own":  # dla deploy-nadzorca.sh: gdzie ten nadzorca ma stanąć
+        print(load_config()["deploy"][sys.argv[2]])
     else:
         sys.exit(__doc__)

@@ -4,3 +4,4 @@ state/
 /config.json
 __pycache__/
 instancje/
+nadzorcy/
