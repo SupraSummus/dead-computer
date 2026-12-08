@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "supervisor"))
 
+import main  # noqa: E402
 from baseline import Baseline, globs  # noqa: E402
 
 STATE = {
@@ -24,6 +25,14 @@ class Patterns(unittest.TestCase):
         self.assertTrue(rx.fullmatch("/etc/cron.d/a/b"))
         self.assertFalse(rx.fullmatch("/etc/cron.d"))
         self.assertFalse(rx.fullmatch("/boot/grub/grub.cfg"))
+
+    def test_session_exception_hides_no_units(self):
+        """Wyjątek dla zakresów sesji nie może objąć usługi ani timera o podobnej nazwie."""
+        rx = globs(main.DEFAULTS["exclude"])
+        self.assertTrue(rx.fullmatch("/run/systemd/transient/session-5.scope"))
+        self.assertTrue(rx.fullmatch("/run/systemd/transient/session-5.scope.d"))
+        self.assertFalse(rx.fullmatch("/run/systemd/transient/session-5.scope.service"))
+        self.assertFalse(rx.fullmatch("/run/systemd/transient/session-5.scope.timer"))
 
     def test_no_patterns_match_nothing(self):
         self.assertFalse(globs([]).fullmatch(""))

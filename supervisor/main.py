@@ -56,8 +56,9 @@ DEFAULTS = {
         "/var/lib/chrony/chrony.drift",
         "/var/lib/cloud/data/status.json",
         "/var/lib/cloud/instances/*/boot-finished",
-        # zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają
-        "/run/systemd/transient/session-*.scope*",
+        # Zakresy sesji logowania: powstają i znikają razem z sesją SSH, niczego nie uruchamiają.
+        # Sama gwiazdka na końcu chowałaby też session-x.scope.service, a to już zwykła usługa.
+        "/run/systemd/transient/session-*.scope", "/run/systemd/transient/session-*.scope.d",
     ],
     # Pliki i katalogi oglądane częściej, niż wynika to z kolejki: to, od czego zależy logowanie,
     # uprawnienia i start systemu, oraz katalogi, w których nowy plik sam coś uruchamia.
