@@ -6,8 +6,8 @@
     python3 supervisor/main.py serve            # nasłuch; instancja bez wzorca najpierw go zbiera
 
 Wymagania wobec instancji: Linux 5.6 lub nowszy (openat2) i Python 3. Reszta jest
-ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`, narodziny procesów
-w `births`.
+ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`, czyny procesów
+w `deeds`.
 
 Instancja to katalog instancje/NAZWA z własnym config.json i state/ (wzorzec, dziennik
 zdarzeń, certyfikat strażników). W config.json nadzorcy są ustawienia wspólne: jego nazwa,
@@ -100,21 +100,29 @@ DEFAULTS = {
     "ima": False,
     # wzorce ścieżek z listy pomiarów, których nadzorca nie ocenia
     "ima_ignore": [],
-    # Narodziny procesów: jądro zapisuje każde uruchomienie programu z wierszem poleceń,
-    # a nadzorca wymaga, żeby każde było wyjaśnione. Włączone oznacza, że jądro instancji
-    # ma audyt: bez niego linia strażników nie powstanie. Ustawienia audytu należą do
-    # stanu jądra we wzorcu, więc po zmianie tego ustawienia zbierz nowy wzorzec.
-    "births": False,
-    # Wyjaśnione narodziny: [wzorzec pliku wykonywalnego, wzorzec wiersza poleceń],
-    # np. ["/usr/lib/openssh/sshd-session", "**"]. Wpis ma być tak wąski, jak się da:
-    # interpreter z dowolnym wierszem poleceń wyjaśnia wszystko.
-    "birth_known": [],
+    # Czyny procesów: jądro zapisuje wywołania, którymi proces zmienia system, a nadzorca
+    # wymaga, żeby każde było wyjaśnione. Lista nazw ze słownika strażnika: CALLS w
+    # agent/observe.py. Niepusta oznacza, że jądro instancji ma audyt: bez niego linia
+    # strażników nie powstanie. Ustawienia audytu należą do stanu jądra we wzorcu, więc
+    # po zmianie tej listy zbierz nowy wzorzec.
+    "deeds": [],
+    # Wyjaśnione czyny: [nazwa, wzorzec pliku wykonywalnego, wzorzec tego, co zrobił].
+    # Dla "exec" to wiersz poleceń, dla "socket" rodzina i rodzaj, dla reszty ścieżka, np.
+    # ["exec", "/usr/lib/openssh/sshd-session", "**"], ["socket", "/usr/sbin/chronyd", "inet dgram"].
+    # Wpis ma być tak wąski, jak się da: interpreter z dowolnym wierszem poleceń wyjaśnia wszystko.
+    "deed_known": [],
+    # Zamknięcie ustawień audytu: po starcie linii reguł nie zmieni nikt, także strażnik,
+    # aż do restartu instancji. Zmiana `deeds`, `roots` albo `exclude` wymaga wtedy restartu.
+    "audit_lock": False,
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
     "guards": 2,
     "round_interval": [2, 6],
     "hash_batch": 40,
     "ls_batch": 16,
     "round_timeout": 30,
+    # Ile sekund strażnik może stać, a runda być w drodze, zanim będzie to alarm. Kto wstrzymuje
+    # strażnika albo jego pakiety, ten wybiera chwilę obserwacji: to okno ma być krótkie.
+    "hold_max": 5,
     "enroll_timeout": 180,
     "give_up": 300,
 }

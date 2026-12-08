@@ -1,6 +1,7 @@
 # Wskazówki do pracy w tym repo
 
 Test całości: `python3 -m unittest discover tests` (Linux 5.6+, openssl, kilka sekund).
+Jako root test sprawdza też zapisy jądra (audyt); bez roota te testy są pomijane.
 Praca do zrobienia jest w `TODO.md`.
 
 Zasady, które już zapadły:
@@ -13,6 +14,8 @@ Zasady, które już zapadły:
 - O tym, co jest pilnowane, decyduje konfiguracja nadzorcy. Strażnik niczego sam nie wybiera.
 - Strażnik ma działać na dowolnym Linuksie. To, co zależy od dystrybucji, należy do `deploy.sh`.
 - Mechanizm zostaje tylko wtedy, gdy wykrywa coś, czego reszta nie widzi.
+- Zdarzenie zapisane przez jądro jest ważniejsze niż próbka: chwilę próbki może wybrać atakujący.
+  Czyn to każde wywołanie, którym proces zmienia system, a narodziny procesu to czyn `exec`.
 - Nadzorca to jeden proces i jeden port dla wszystkich swoich instancji.
   Instancja to katalog `instancje/NAZWA`, a żadna nie jest domyślna.
 - Instancję może pilnować kilku nadzorców.

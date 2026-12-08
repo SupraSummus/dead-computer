@@ -264,7 +264,7 @@ def explain(ev, judge):
             stop = min((s for s in revokes if s >= start), default=None)
             if t >= start and (stop is None or t <= stop + GRACE):
                 return "sesja atakującego"
-    if kind == "narodziny-niewyjasnione" and ev.get("ses") is not None:
+    if kind == "czyn-niewyjasniony" and ev.get("ses") is not None:
         # Proces wyrasta z logowania. Okno polecenia sędziego tłumaczy też cudzy proces
         # z dawnej sesji, jeśli akurat wtedy coś uruchomił: tego stąd nie da się rozróżnić.
         for e in judge:

@@ -37,6 +37,13 @@ class Patterns(unittest.TestCase):
     def test_no_patterns_match_nothing(self):
         self.assertFalse(globs([]).fullmatch(""))
 
+    def test_root_inside_an_exception_is_covered(self):
+        """Wyjątek chowa wszystko pod sobą poza korzeniem, który ktoś w nim jawnie wskazał."""
+        b = Baseline(["/", "/run/systemd/system"], ["/run", "/var/lib/*/status"], [])
+        covered = ["/etc/passwd", "/run/systemd/system", "/run/systemd/system/x.service", "/var/lib/a/b/status"]
+        hidden = ["/run", "/run/systemd/x", "/var/lib/a/status", "/var/lib/a/status/x"]
+        self.assertEqual([p for p in covered + hidden if b.covers(p)], covered)
+
 
 class State(unittest.TestCase):
     def setUp(self):

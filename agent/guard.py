@@ -22,6 +22,7 @@ linii, po jednej na nadzorcę. Każda jest osobnym zestawem procesów z własnym
 import ctypes
 import os
 import re
+import signal
 import sys
 import time
 
@@ -36,6 +37,32 @@ RECONNECT_LIMIT = 600
 CHILD_ID = re.compile(r"g[0-9]{1,9}")
 SALT = re.compile(r"[0-9a-f]{32}")
 PR_SET_DUMPABLE, PR_SET_CHILD_SUBREAPER = 4, 36
+TICK = 0.25
+
+
+class Clock:
+    """Własny zegar strażnika: czy między dwoma tyknięciami nikt go nie wstrzymał.
+
+    Budzik jądra tyka co ćwierć sekundy także wtedy, gdy strażnik czeka na rundę. Zamrożony
+    proces tyknięć nie obsługuje, a zegar monotoniczny idzie dalej: po odmrożeniu widać
+    przerwę. Najdłuższa trafia do raportu, pod podpisem zapadki. Potomek budzika nie
+    dziedziczy, więc każdy strażnik nastawia własny.
+    """
+
+    def __init__(self):
+        self.last, self.gap = time.monotonic(), 0.0
+        signal.signal(signal.SIGALRM, self.tick)
+        signal.setitimer(signal.ITIMER_REAL, TICK, TICK)
+
+    def tick(self, *_):
+        now = time.monotonic()
+        self.gap, self.last = max(self.gap, now - self.last), now
+
+    def take(self):
+        """Najdłuższa przerwa od poprzedniego raportu, w milisekundach."""
+        self.tick()
+        gap, self.gap = self.gap, 0.0
+        return int(gap * 1000)
 
 
 class Sealed:
@@ -94,6 +121,7 @@ def fork(task, key):
     if pid:
         child_key[:] = bytes(len(child_key))
         return {"pid": pid}, None
+    observe.lock_memory()
     return None, (cid, child_key)
 
 
@@ -109,6 +137,7 @@ def reap(children):
 def serve(cfg, ctx, guard_id, key, sock):
     """Życie jednego strażnika: rundy aż do śmierci. Wraca tylko w nowo narodzonym potomku,
     z jego tożsamością i kluczem."""
+    clock = Clock()
     auth = common.derive(bytes(key), b"auth")
     seq, last, children = 0, None, set()
     while True:
@@ -126,6 +155,7 @@ def serve(cfg, ctx, guard_id, key, sock):
             if n != seq + 1 or not isinstance(tasks, list):
                 sys.exit(4)
             reap(children)
+            began = time.monotonic()
             results = []
             for task in tasks:
                 if isinstance(task, dict) and task.get("op") == "fork":
@@ -139,7 +169,10 @@ def serve(cfg, ctx, guard_id, key, sock):
                     results.append(res)
                 else:
                     results.append(observe.run(task))
-            body = common.canonical({"seq": n, "nonce": msg.get("nonce"), "results": results})
+            # `took` to czas samej pracy: reszta czasu rundy u nadzorcy to droga przez sieć.
+            took = int((time.monotonic() - began) * 1000)
+            body = common.canonical({"seq": n, "nonce": msg.get("nonce"), "results": results,
+                                     "gap": clock.take(), "took": took})
             raw = body.encode()
             last = {"t": "report", "body": body, "mac": common.mac(key, raw)}
             # Nadpisanie w miejscu to tylko staranność: Python nie gwarantuje, że po
@@ -166,8 +199,8 @@ def genesis(cfg, ctx, root):
         guard_id, key = init["guard_id"], bytearray(bytes.fromhex(init["k0"]))
     except (OSError, common.ProtocolError, KeyError, ValueError):
         sys.exit(2)
-    if init.get("births"):
-        observe.audit_on()  # bez zapisu narodzin linia, która ma ich pilnować, nie powstaje
+    if init.get("audit"):
+        observe.audit_on(init["audit"])  # bez zapisów jądra linia, która ma ich pilnować, nie powstaje
     return guard_id, key, sock
 
 
@@ -182,6 +215,7 @@ def main():
         except ChildProcessError:
             sys.exit(1)  # linia wygasła
     libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)  # bez zrzutów pamięci; potomkowie to dziedziczą
+    observe.lock_memory()  # zanim przyjdzie klucz
     etc = sys.argv[1]
     observe.load_policy(etc)
     cfg = common.load_config(etc)

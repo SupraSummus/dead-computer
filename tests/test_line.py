@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ sys.path[:0] = [str(ROOT / "supervisor"), str(ROOT / "agent")]
 import common  # noqa: E402
 import main  # noqa: E402
 import observe  # noqa: E402
+from baseline import Baseline  # noqa: E402
 from core import Front, Supervisor  # noqa: E402
 
 GUARDS = 3
@@ -33,9 +35,9 @@ AUDIT_DEL_RULE = 1012  # strażnik reguł nie usuwa, więc sam tej liczby nie zn
 
 
 def audit_before():
-    """Stan audytu sprzed testu albo None, gdy zapisu narodzin nie da się tu sprawdzić."""
+    """Stan audytu sprzed testu albo None, gdy zapisów jądra nie da się tu sprawdzić."""
     try:
-        return observe._audit_status() if os.geteuid() == 0 and observe._audit_rules() else None
+        return observe._audit_status() if os.geteuid() == 0 and observe.AUDIT_ARCH.get(os.uname().machine) else None
     except OSError:
         return None
 
@@ -48,6 +50,14 @@ def audit_restore(status, rules):
         observe._audit_set(field, status[field[1]])
 
 
+def wait(cond, why, timeout=20):
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > end:
+            raise AssertionError(why)
+        time.sleep(0.05)
+
+
 class Records(unittest.TestCase):
     """Zapisy audytu z prawdziwego jądra (6.18): co z nich składa strażnik."""
 
@@ -57,10 +67,11 @@ class Records(unittest.TestCase):
         'ses=7 comm="sh" exe="/usr/bin/dash" key=(null)'
     )
     HEXED = "6563686F202761206227"  # napis ze spacją jądro podaje szesnastkowo
+    PATH = "item=%d name=%s inode=131 dev=fe:01 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=%s cap_fp=0"
 
     def feed(self, *records):
         self.pending = {}
-        return [observe._birth(self.pending, kind, "audit(1796688266.538:%d): %s" % (n, text)) for n, kind, text in records]
+        return [observe._record(self.pending, kind, "audit(1796688266.538:%d): %s" % (n, text)) for n, kind, text in records]
 
     def test_birth_is_whole_at_its_end_mark(self):
         got = self.feed(
@@ -68,14 +79,43 @@ class Records(unittest.TestCase):
             (3, 1309, 'argc=3 a0="/bin/sh" a1="-c" a2=' + self.HEXED), (3, 1307, 'cwd="/"'), (3, 1320, ""),
             (4, 1309, 'argc=2 a0="x" a1_len=4 a1[0]=6162 a1[1]=6364'), (4, 1309, "a1[2]=6566"), (4, 1320, ""),
         )
-        self.assertEqual(got[4], [570, 568, 0, 7, "/usr/bin/dash", "/bin/sh -c echo 'a b'"])
-        self.assertEqual(got[7][5], "x abcd")
+        self.assertEqual(got[4], [["exec", 570, 568, 0, 7, "/usr/bin/dash", "/bin/sh -c echo 'a b'"]])
+        self.assertEqual(got[7][0][6], "x abcd")
         self.assertEqual([g for g in got if g], [got[4], got[7]])
         self.assertFalse(self.pending)
 
-    def test_other_calls_are_not_births(self):
+    def test_other_calls_are_not_events(self):
+        """Nieudane wywołanie i wywołanie bez nazwy w słowniku i bez ścieżek: to nie są zdarzenia."""
         got = self.feed((5, 1300, self.CALL % (59, "no")), (5, 1320, ""), (6, 1300, self.CALL % (44, "yes")), (6, 1320, ""))
-        self.assertEqual(got, [None] * 4)
+        self.assertEqual(got, [[]] * 4)
+
+    def test_write_is_one_event_per_path(self):
+        """Zmiana nazwy dotyka dwóch plików. Katalog nadrzędny nie jest zapisanym plikiem."""
+        got = self.feed(
+            (7, 1300, self.CALL % (82, "yes")), (7, 1307, 'cwd="/etc"'), (7, 1302, self.PATH % (0, '"/etc"', "PARENT")),
+            (7, 1302, self.PATH % (1, '"nowy"', "DELETE")), (7, 1302, self.PATH % (2, '"/etc/../etc/passwd"', "CREATE")),
+            (7, 1320, ""),
+        )
+        self.assertEqual([e[0::6] for e in got[5]], [["write", "/etc/nowy"], ["write", "/etc/passwd"]])
+
+
+class Hidden(unittest.TestCase):
+    def test_process_with_dead_main_thread_is_seen(self):
+        """Proces, którego wątek główny skończył pracę, wygląda w /proc jak zakończony: bez pliku,
+        bez wiersza poleceń, bez mapowań. Działa dalej, więc nie może ujść ocenie."""
+        code = "import ctypes,threading,time\nthreading.Thread(target=time.sleep,args=(60,)).start()\n" \
+               "print(flush=True)\nctypes.CDLL(None).pthread_exit(None)"
+        child = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.stdout.close)
+        child.stdout.readline()
+        seen = lambda: next(p for p in observe.procs()[0] if p["pid"] == child.pid)
+        wait(lambda: seen()["state"] == "Z", "wątek główny nie skończył pracy")
+        judge = lambda p: [kind for _, kind, _ in Baseline().check_procs([dict(p, age=1000)], {}, 180, lambda p: False)]
+        self.assertNotIn("exe", seen())
+        self.assertEqual(judge(seen()), ["proces-bez-pliku"])
+        self.assertEqual(judge(dict(seen(), live=False)), [])  # naprawdę zakończony, czeka tylko na rodzica
 
 
 class Line(unittest.TestCase):
@@ -101,14 +141,16 @@ class Line(unittest.TestCase):
         (etc / "policy.json").write_text('{"allow": ["/"]}')
 
         cls.audit = audit_before()
-        if cls.audit:
-            have = observe._audit(observe.AUDIT_LIST_RULES, dump=True)
-            cls.addClassCleanup(audit_restore, cls.audit, [r for r in observe._audit_rules() if r not in have])
         cfg = dict(main.DEFAULTS, listen_host="127.0.0.1", listen_port=0, agent_ips=["127.0.0.1"],
                    public_host="127.0.0.1", agent_dir=str(ROOT / "agent"), agent_etc=str(etc), roots=[str(cls.tree)], exclude=[],
-                   guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5,
-                   births=bool(cls.audit), birth_known=[["/**", "** znane-narodziny"]])
+                   guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5, hold_max=1,
+                   deeds=list(observe.CALLS) if cls.audit else [],
+                   deed_known=[["exec", "/**", "** znany-czyn"], ["write", "/**", "**/znany-czyn"]])
         cls.sup = Supervisor(cfg, home / "state", "proba")
+        if cls.audit:
+            have = observe._audit(observe.AUDIT_LIST_RULES, dump=True)
+            rules = [r for r in observe._audit_rules(cls.sup.audit_spec()) if r not in have]
+            cls.addClassCleanup(audit_restore, cls.audit, rules)
         cls.other = Supervisor(cfg, other / "state", "druga")
         front = Front(cfg, state, [cls.sup, cls.other])
         cls.loop = asyncio.new_event_loop()
@@ -132,7 +174,7 @@ class Line(unittest.TestCase):
         cls.services = []
         cls.addClassCleanup(cls.stop_services)
         cls.start_service(etc)
-        cls.wait(lambda: len(cls.sup.born()) == GUARDS, "linia nie urosła do zadanej liczby")
+        wait(lambda: len(cls.sup.born()) == GUARDS, "linia nie urosła do zadanej liczby")
 
     @classmethod
     def start_service(cls, etc):
@@ -149,14 +191,6 @@ class Line(unittest.TestCase):
                 pass
             p.wait()
 
-    @staticmethod
-    def wait(cond, why, timeout=20):
-        end = time.monotonic() + timeout
-        while not cond():
-            if time.monotonic() > end:
-                raise AssertionError(why)
-            time.sleep(0.05)
-
     def events(self):
         with open(self.sup.state / "events.jsonl") as f:
             return [json.loads(line) for line in f]
@@ -165,34 +199,52 @@ class Line(unittest.TestCase):
         return [e["kind"] for e in self.events()]
 
     def saw(self, kind):
-        self.wait(lambda: kind in self.kinds(), "brak zdarzenia " + kind)
+        wait(lambda: kind in self.kinds(), "brak zdarzenia " + kind)
 
     def test_1_line_grows_from_one_guard(self):
         """Z dysku powstaje jeden strażnik, reszta rodzi się z niego, bez żadnego alarmu o linii."""
         self.assertEqual([g.origin for g in self.sup.born()].count("dysk"), 1)
         alarms = {"linia-przerwana", "straznik-podmieniony", "falszywy-dowod", "zapadka-peknieta", "zadanie-odrzucone"}
+        alarms |= {"straznik-wstrzymany", "runda-przytrzymana"}
         self.assertFalse(alarms & set(self.kinds()))
 
     def test_2_changed_file_is_seen(self):
         (self.tree / "f1").write_text("zmiana\n")
         self.saw("zmieniona-tresc")
 
-    def test_2_every_birth_is_seen(self):
-        """Proces, który żyje ułamek sekundy, i tak jest zapisany: z programem i wierszem poleceń."""
+    def test_2_every_deed_is_seen(self):
+        """Czyn jest zapisany w chwili, gdy się dzieje: proces może żyć ułamek sekundy, plik
+        wrócić do dawnej treści, a gniazdo zniknąć, zanim strażnik zrobi następną próbkę."""
         if not self.audit:
-            self.skipTest("zapis narodzin wymaga roota i jądra z audytem")
-        subprocess.run(["/bin/sh", "-c", "exit 0 # obce narodziny"])
-        subprocess.run(["/bin/sh", "-c", "exit 0 # znane-narodziny"])
-        births = lambda: [e["what"] for e in self.events() if e["kind"] == "narodziny-niewyjasnione"]
-        self.wait(lambda: "/bin/sh -c exit 0 # obce narodziny" in births(), "narodziny nie zostały zapisane")
-        self.assertNotIn("/bin/sh -c exit 0 # znane-narodziny", births())
-        self.assertFalse({"narodziny-zgubione", "audyt-zmieniony", "nowy-stan-jadra"} & set(self.kinds()))
+            self.skipTest("zapis czynów wymaga roota i jądra z audytem")
+        for name in ("obcy", "znany"):
+            subprocess.run(["/bin/sh", "-c", "exit 0 # %s-czyn" % name])
+            (self.tree / (name + "-czyn")).write_text("x")
+            (self.tree / (name + "-czyn")).unlink()
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM).close()
+        deeds = lambda: {(e["call"], e["what"]) for e in self.events() if e["kind"] == "czyn-niewyjasniony"}
+        want = {("exec", "/bin/sh -c exit 0 # obcy-czyn"), ("write", str(self.tree / "obcy-czyn")), ("socket", "inet dgram")}
+        wait(lambda: want <= deeds(), "czyn nie został zapisany")
+        self.assertFalse([what for _, what in deeds() if what.endswith("znany-czyn")])
+        guards = {g.pid for g in self.sup.born()}  # połączenie strażnika z nadzorcą nie jest obcym czynem
+        self.assertFalse([e for e in self.events() if e["kind"] == "czyn-niewyjasniony" and e["pid"] in guards])
+        self.assertFalse({"czyny-zgubione", "audyt-zmieniony", "nowy-stan-jadra"} & set(self.kinds()))
 
-    def test_2_silenced_births_are_an_alarm(self):
+    def test_2_held_guard_is_seen_by_its_own_clock(self):
+        """Wstrzymany strażnik nie obserwuje. Po wznowieniu sam mówi, jak długo stał."""
+        victim = self.sup.born()[0]
+        os.kill(victim.pid, signal.SIGSTOP)
+        time.sleep(1.5)
+        os.kill(victim.pid, signal.SIGCONT)
+        self.saw("straznik-wstrzymany")
+        rounds = victim.rounds
+        wait(lambda: victim.rounds > rounds + 2, "strażnik nie wrócił do pracy po wstrzymaniu")
+
+    def test_2_silenced_deeds_are_an_alarm(self):
         """Wyłączenie zapisu zostawia ślad w samym zapisie, a jego brak widać w stanie jądra."""
         if not self.audit:
-            self.skipTest("zapis narodzin wymaga roota i jądra z audytem")
-        rule = observe._audit_rules()[0]
+            self.skipTest("zapis czynów wymaga roota i jądra z audytem")
+        rule = observe._audit_rules(self.sup.audit_spec())[0]
         observe._audit(AUDIT_DEL_RULE, rule)
         self.saw("audyt-zmieniony")
         self.saw("nowy-stan-jadra")
@@ -219,13 +271,13 @@ class Line(unittest.TestCase):
         common.send(sock, {"t": "proof", "mac": "00" * 32, "pid": victim.pid, "start": victim.start})
         self.saw("falszywy-dowod")
         rounds = victim.rounds
-        self.wait(lambda: victim.rounds > rounds + 2, "strażnik przestał raportować po próbie przejęcia")
+        wait(lambda: victim.rounds > rounds + 2, "strażnik przestał raportować po próbie przejęcia")
 
     def test_5_guard_returns_after_lost_connection(self):
         victim = self.sup.born()[0]
         old, rounds = victim.writer, victim.rounds
         self.loop.call_soon_threadsafe(old.close)
-        self.wait(lambda: victim.writer not in (old, None) and victim.rounds > rounds + 2,
+        wait(lambda: victim.writer not in (old, None) and victim.rounds > rounds + 2,
                   "strażnik nie wrócił z dowodem klucza")
         self.assertIn(victim, self.sup.born())
 
@@ -233,14 +285,14 @@ class Line(unittest.TestCase):
         victim = self.sup.born()[-1]
         os.kill(victim.pid, signal.SIGKILL)
         self.saw("straznik-martwy")
-        self.wait(lambda: len(self.sup.born()) == GUARDS and victim not in self.sup.born(), "linia się nie dopełniła")
+        wait(lambda: len(self.sup.born()) == GUARDS and victim not in self.sup.born(), "linia się nie dopełniła")
         self.assertNotIn("linia-przerwana", self.kinds())
 
     def test_7_new_baseline_keeps_the_line(self):
         """Usunięty wzorzec jest zbierany od nowa przez żywą linię."""
         line, before = self.sup.line, self.kinds().count("wzorzec-gotowy")
         os.remove(self.sup.baseline_path)
-        self.wait(lambda: self.kinds().count("wzorzec-gotowy") > before, "nowy wzorzec nie powstał")
+        wait(lambda: self.kinds().count("wzorzec-gotowy") > before, "nowy wzorzec nie powstał")
         self.assertIs(self.sup.line, line)
         self.assertEqual(len(self.sup.born()), GUARDS)
 
@@ -249,7 +301,7 @@ class Line(unittest.TestCase):
         old = {g.id for g in self.sup.born()}
         self.start_service(self.etc)
         self.saw("linia-przerwana")
-        self.wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()},
+        wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()},
                   "nowa linia nie zastąpiła starej")
 
 

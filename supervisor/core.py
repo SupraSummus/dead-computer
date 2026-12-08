@@ -90,6 +90,7 @@ class Line:
     def __init__(self, holder):
         self.holder = holder  # proces, który trzyma usługę przy życiu; nie jest strażnikiem
         self.guards = {}  # zapowiedziani i żywi
+        self.kin = set()  # pid każdego strażnika linii, także takiego, który się jeszcze nie zgłosił
         self.proc_ids = None  # (pid, start) procesów ze wzorca widzianych od początku linii
         self.ima_seen = 0  # ile wpisów listy pomiarów jądra nadzorca już ocenił
 
@@ -161,7 +162,7 @@ class Supervisor:
         self.baseline = Baseline.load(self.baseline_path)
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
         self.ima_ignore = globs(cfg["ima_ignore"])
-        self.birth_known = [(globs([exe]), globs([argv])) for exe, argv in cfg["birth_known"]]
+        self.deed_known = [(name, globs([exe]), globs([what])) for name, exe, what in cfg["deed_known"]]
         self.line = None
         self.rounds = 0
         self.counter = 0
@@ -233,6 +234,7 @@ class Supervisor:
         musi przyjść z tego samego."""
         if g.pid is None:
             g.pid, g.start, g.since = pid, start, time.monotonic()
+            line.kin.add(pid)
             g.reader, g.writer = reader, writer
             self.events.emit("INFO", "straznik-start", guard=g.id, pid=pid, z=g.origin)
             g.task = asyncio.create_task(self.guard_life(line, g))
@@ -259,10 +261,23 @@ class Supervisor:
                 g.task.cancel()
         line = self.line = Line(holder)
         g = self.expect(line, secrets.token_bytes(32), "dysk")
-        init = {"t": "init", "guard_id": g.id, "k0": g.key.hex(), "births": bool(self.cfg["births"])}
+        init = {"t": "init", "guard_id": g.id, "k0": g.key.hex(), "audit": self.audit_spec()}
         writer.write(common.pack(init))
         await writer.drain()
         self.attach(line, g, pid, start, reader, writer)
+
+    def audit_spec(self):
+        """Które zapisy jądra ma włączyć pierwszy strażnik linii.
+
+        Zapis do plików jądro zapisuje pod korzeniami wzorca. O tym, czy zapis leży we wzorcu,
+        rozstrzyga nadzorca (`covers`). Wyjątki przekazane jądru tylko zmniejszają ruch, więc
+        idą tam jedynie te, które jądro rozumie i które nie mają w środku korzenia.
+        """
+        cfg = self.cfg
+        if not cfg["deeds"]:
+            return None
+        skip = [e for e in cfg["exclude"] if not set("*?") & set(e) and not any(r.startswith(e + "/") for r in cfg["roots"])]
+        return {"calls": cfg["deeds"], "watch": cfg["roots"], "skip": skip, "lock": cfg["audit_lock"]}
 
     async def guard_prove(self, reader, writer, hello):
         """Każde połączenie strażnika po początku linii: nowo narodzonego i wracającego po zerwaniu.
@@ -347,6 +362,7 @@ class Supervisor:
     async def round(self, g, tasks, timeout):
         """Jeden obrót zapadki: zadania, podpisany raport, nowy klucz."""
         rnd = {"t": "round", "seq": g.seq + 1, "nonce": secrets.token_hex(16), "tasks": tasks}
+        asked = time.monotonic()
         msg = await self.exchange(g, rnd, timeout)
         body, sig = msg.get("body"), msg.get("mac")
         if not isinstance(body, str) or not isinstance(sig, str):
@@ -360,14 +376,27 @@ class Supervisor:
             raise RatchetBreak("raport nie jest JSON-em")
         if not isinstance(rep, dict) or rep.get("seq") != rnd["seq"] or rep.get("nonce") != rnd["nonce"]:
             raise RatchetBreak("raport nie odpowiada rundzie")
-        results = rep.get("results")
+        results, gap, took = rep.get("results"), rep.get("gap"), rep.get("took")
         if not isinstance(results, list) or len(results) != len(tasks):
             raise RatchetBreak("raport nie odpowiada zadaniom")
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (gap, took)):
+            raise RatchetBreak("raport bez zegara strażnika")
+        self.check_hold(g, gap / 1000, time.monotonic() - asked - took / 1000)
         g.key = common.advance(g.key, raw)
         g.seq += 1
         g.rounds += 1
         self.rounds += 1
         return results
+
+    def check_hold(self, g, gap, road):
+        """Strażnik obserwuje wtedy, gdy dostanie rundę, więc kto umie go wstrzymać albo
+        przytrzymać rundę w drodze, ten wybiera chwilę obserwacji. `gap` to najdłuższa przerwa
+        we własnym zegarze strażnika, a `road` to czas rundy poza jego pracą."""
+        limit = self.cfg["hold_max"]
+        if gap > limit:
+            self.events.emit("ALARM", "straznik-wstrzymany", guard=g.id, przerwa="%.1fs" % gap)
+        if road > limit:
+            self.events.emit("ALARM", "runda-przytrzymana", guard=g.id, seq=g.seq + 1, droga="%.1fs" % road)
 
     async def exchange(self, g, rnd, timeout):
         """Wysyła rundę i czeka na raport, także przez zerwanie i wznowienie połączenia.
@@ -500,9 +529,10 @@ class Supervisor:
             return b.check_state(res["s"])
         if op == "ima":
             return self.check_ima(line, task, res)
-        if op == "births":
-            return self.check_births(res)
-        return []  # narodziny: potomek zgłasza się sam, a wynik rodzica jest tylko potwierdzeniem
+        if op == "deeds":
+            return self.check_deeds(line, res)
+        line.kin.add(res["pid"])  # narodziny strażnika: potomek zgłosi się sam, tu jest tylko jego pid
+        return []
 
     def is_guard(self, p):
         """Proces z kodem strażnika tego nadzorcy. Czy należy do linii, wie tylko nadzorca.
@@ -564,17 +594,23 @@ class Supervisor:
         line.ima_seen += len(entries)
         return self.baseline.check_ima(entries, self.ima_ignore)
 
-    def check_births(self, res):
-        """Narodziny procesów zapisane przez jądro: każde ma być wyjaśnione w `birth_known`.
-        Każdy strażnik czyta zapisy osobno, więc te same narodziny przychodzą od każdego z nich."""
+    def check_deeds(self, line, res):
+        """Czyny procesów zapisane przez jądro: każdy ma być wyjaśniony w `deed_known`.
+        Każdy strażnik czyta zapisy osobno, więc ten sam czyn przychodzi od każdego z nich."""
         out = [("ALARM", "audyt-zmieniony", {"what": str(text)[:200]}) for text in res["c"]]
         if res["over"]:
-            out.append(("ALARM", "narodziny-zgubione", {"what": "strażnik nie nadążył z odczytem"}))
-        for pid, ppid, uid, ses, exe, argv in res["e"]:
-            if not isinstance(exe, str) or not isinstance(argv, str):
-                raise TypeError("zły zapis narodzin")
-            if not any(e.fullmatch(exe) and a.fullmatch(argv) for e, a in self.birth_known):
+            out.append(("ALARM", "czyny-zgubione", {"what": "strażnik nie nadążył z odczytem"}))
+        for name, pid, ppid, uid, ses, exe, what in res["e"]:
+            if not all(isinstance(v, str) for v in (name, exe, what)):
+                raise TypeError("zły zapis audytu")
+            if name not in self.cfg["deeds"]:
+                continue  # zapis, o który prosił inny nadzorca tej instancji
+            if name == "socket" and pid in line.kin:
+                continue  # jedyny czyn strażnika: połączenie z nadzorcą
+            if name == "write" and what.startswith("/") and not self.baseline.covers(what):
+                continue  # zapis poza wzorcem; zapis bez znanej ścieżki zostaje
+            if not any(n == name and e.fullmatch(exe) and w.fullmatch(what) for n, e, w in self.deed_known):
                 # `ses` to numer logowania, z którego proces wyrasta: zostaje przy nim także po odpięciu od sesji
                 who = {"pid": pid, "ppid": ppid, "uid": uid, "ses": None if ses == NO_SESSION else ses}
-                out.append(("ALARM", "narodziny-niewyjasnione", {"path": exe, "what": argv[:200], **who}))
+                out.append(("ALARM", "czyn-niewyjasniony", {"call": name, "path": exe, "what": what[:200], **who}))
         return out

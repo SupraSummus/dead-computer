@@ -110,10 +110,15 @@ class Baseline:
     def excluded(self, path):
         return self._excluded.fullmatch(path) is not None
 
-    def under_excluded(self, path):
-        """Czy ścieżka albo któryś z jej katalogów nadrzędnych jest wyjątkiem."""
+    def covers(self, path):
+        """Czy ścieżka leży we wzorcu: pod którymś korzeniem i bez wyjątku po drodze od niego.
+        Korzeń wewnątrz wyjątku, np. /run/systemd/system w /run, jest więc we wzorcu."""
         parts = path.split("/")
-        return any(self.excluded("/".join(parts[:i]) or "/") for i in range(2, len(parts) + 1))
+        up = ["/".join(parts[:i]) or "/" for i in range(len(parts), 0, -1)]  # od ścieżki w górę
+        for i, p in enumerate(up):
+            if p in self.roots:
+                return not any(self.excluded(q) for q in up[:i])
+        return False
 
     # --- pliki i katalogi ---
 
@@ -238,7 +243,8 @@ class Baseline:
             if "exe" not in p:
                 # Zwykle proces, który właśnie się kończy. Starszy to taki, którego wątek główny
                 # już nie żyje, a reszta działa dalej bez pliku, po którym dałoby się ją poznać.
-                if p["state"] != "Z" and age >= min_age:
+                # Jądro pokazuje go jak zakończony: zdradzają go tylko żywe wątki.
+                if (p["state"] != "Z" or p.get("live")) and age >= min_age:
                     out.append(dev("ALARM", "proces-bez-pliku", what="pid %d" % pid, pid=pid, uid=p.get("uid")))
                 continue
             exe, sha, argv = p["exe"], p["sha"], p["argv"]
@@ -293,7 +299,7 @@ class Baseline:
         return {
             "socks": {"%s %s:%d" % tuple(s) for s in state["socks"]},
             "mods": {"%s" % m for m in state["mods"]},
-            "mounts": {" ".join(m) for m in state["mounts"] if not self.under_excluded(m[0])},
+            "mounts": {" ".join(m) for m in state["mounts"] if self.covers(m[0])},
             "kern": {"%s=%s" % (name, str(value)[:200]) for name, value in state["kern"].items()},
         }
 

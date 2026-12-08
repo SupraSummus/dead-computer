@@ -72,11 +72,13 @@ class _OpenHow(ctypes.Structure):
 def _openat2(dirfd, rel, flags):
     """Otwiera `rel` względem uchwytu: bez montowań, bez dowiązań, bez wyjścia powyżej."""
     how = _OpenHow(flags | os.O_CLOEXEC, 0, STRICT)
-    fd = _libc.syscall(SYS_OPENAT2, dirfd, os.fsencode(rel), ctypes.byref(how), ctypes.sizeof(how))
-    if fd < 0:
+    while True:
+        fd = _libc.syscall(SYS_OPENAT2, dirfd, os.fsencode(rel), ctypes.byref(how), ctypes.sizeof(how))
+        if fd >= 0:
+            return fd
         e = ctypes.get_errno()
-        raise OSError(e, os.strerror(e), rel)
-    return fd
+        if e != errno.EINTR:  # tyknięcie zegara strażnika przerwało wywołanie
+            raise OSError(e, os.strerror(e), rel)
 
 
 def _unescape(field):
@@ -271,6 +273,13 @@ class _Proc:
         rest = data[data.rindex(")") + 2 :].split()
         return rest[0], int(rest[1]), int(rest[19]), int(rest[6])  # stan, ppid, czas startu, flagi
 
+    def threads(self):
+        fd = _openat2(self.fd, "task", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return len(os.listdir(fd))
+        finally:
+            os.close(fd)
+
     def tracer(self):
         for line in self.text("status").splitlines():
             if line.startswith("TracerPid:"):
@@ -305,7 +314,8 @@ class _Proc:
 def procs():
     """Wszystkie procesy poza wątkami jądra, oraz pliki zmapowane przez nie jako wykonywalne.
 
-    Każdy proces ma pid, rodzica, czas startu, wiek i stan. Resztę (plik wykonywalny z hashem,
+    Każdy proces ma pid, rodzica, czas startu, wiek i stan, a zakończony to, czy ma jeszcze
+    żywe wątki. Resztę (plik wykonywalny z hashem,
     wiersz poleceń, śledzącego, mapowania) ma ten, którego da się obejrzeć: nie da się
     procesu, który właśnie się skończył, ani takiego, którego wątek główny już nie żyje.
     """
@@ -333,6 +343,9 @@ def procs():
                     "pid": int(name), "ppid": ppid, "uid": os.fstat(p.fd).st_uid, "start": start,
                     "age": max(0, int(up - start / HZ)), "state": state,
                 }
+                if state == "Z":
+                    # Wątek główny nie żyje, ale proces działa, dopóki ma inne wątki.
+                    entry["live"] = p.threads() > 1
                 try:
                     entry.update(_details(p, entry["pid"], cache, maps, init_ns))
                 except OSError:
@@ -414,6 +427,20 @@ def conns():
     return sorted(out)
 
 
+def lock_memory():
+    """Przypina całą pamięć procesu, obecną i przyszłą: klucz nie trafi do pliku wymiany.
+    Potomek tego nie dziedziczy, więc woła to każdy strażnik po narodzinach."""
+    _libc.mlockall(3)  # MCL_CURRENT | MCL_FUTURE; czy się udało, mówi _locked()
+
+
+def _locked():
+    """Czy pamięć tego strażnika jest przypięta."""
+    for line in _text(_own("status")).splitlines():
+        if line.startswith("VmLck:"):
+            return int(line.split()[1]) > 0
+    return None
+
+
 def kern():
     """Ustawienia jądra: czy da się czytać pamięć strażników i co jądro uruchamia samo."""
     out = {}
@@ -432,6 +459,7 @@ def kern():
         out["binfmt"] = None
     out["ima"] = _ima_state()
     out["audit"] = _audit_state()
+    out["mlock"] = _locked()
     return out
 
 
@@ -497,28 +525,76 @@ def ima(skip, limit):
     return {"n": n, "e": out}
 
 
-# --- narodziny procesów -------------------------------------------------------------
-# Jądro zapisuje każde uruchomienie programu (execve) razem z wierszem poleceń, w chwili
-# wywołania: proces nie zdąży niczego o sobie zmienić, a krótkie życie go nie ukryje.
+# --- czyny procesów -------------------------------------------------------------------
+# Jądro zapisuje wybrane wywołania systemowe w chwili, gdy się kończą: proces nie zdąży
+# niczego o sobie zmienić, a krótkie życie go nie ukryje. Czyn to wszystko, czym proces
+# zmienia system: uruchomienie programu (narodziny), montowanie, moduł jądra, gniazdo
+# sieciowe, zapis do pliku.
 # Zapisy robi podsystem audytu. Strażnik czyta je z grupy rozgłoszeniowej, więc nie
 # zastępuje demona audytu i nikogo nie wstrzymuje: gdy nie nadąża, zapis przepada, a to widać.
 
 NETLINK_AUDIT = 9
 AUDIT_GET, AUDIT_SET, AUDIT_ADD_RULE, AUDIT_LIST_RULES = 1000, 1001, 1011, 1013
-AUDIT_SYSCALL, AUDIT_CONFIG_CHANGE, AUDIT_EXECVE, AUDIT_EOE, AUDIT_FEATURE_CHANGE = 1300, 1305, 1309, 1320, 1328
+AUDIT_SYSCALL, AUDIT_PATH, AUDIT_CONFIG_CHANGE, AUDIT_CWD, AUDIT_EXECVE = 1300, 1302, 1305, 1307, 1309
+AUDIT_EOE, AUDIT_FEATURE_CHANGE = 1320, 1328
 NLMSG_ERROR, NLMSG_DONE = 2, 3
 NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP = 1, 4, 0x300
 # pola stanu audytu: [bit, którym się je ustawia, miejsce w odpowiedzi]
 AUDIT_ENABLED, AUDIT_RATE, AUDIT_BACKLOG_LIMIT, AUDIT_BACKLOG_WAIT, AUDIT_LOST = (1, 1), (8, 4), (16, 5), (32, 9), (64, 6)
 AUDIT_BACKLOG = 8192
-# Architektura wywołań systemowych i numery execve oraz execveat: własna maszyny i ta,
-# w której działają na niej programy 32-bitowe.
+AUDIT_LOCKED = 2  # audyt włączony tak, że ustawień i reguł nie da się zmienić do restartu
+# reguła: działanie, pola i sposoby porównania
+NEVER, ALWAYS = 0, 2
+F_ARCH, F_PERM, F_DIR, F_ARG0 = 11, 106, 107, 200
+EQ, NE = 0x40000000, 0x30000000
+PERM_WRITE_ATTR = 2 | 8  # zapis treści i zmiana atrybutów
+# Architektury wywołań systemowych: własna maszyny i ta, w której działają na niej programy
+# 32-bitowe. Liczba to kolumna w CALLS.
 AUDIT_ARCH = {
-    "x86_64": ((0xC000003E, (59, 322)), (0x40000003, (11, 358))),
-    "aarch64": ((0xC00000B7, (221, 281)), (0x40000028, (11, 387))),
+    "x86_64": ((0xC000003E, 0), (0x40000003, 1)),
+    "aarch64": ((0xC00000B7, 2), (0x40000028, 3)),
 }
-EXEC_CALLS = {(arch, nr) for rules in AUDIT_ARCH.values() for arch, calls in rules for nr in calls}
-BIRTHS_MAX = 4000
+DEEDS_MAX = 4000
+
+
+def _socket_kind(a0, a1):
+    """Rodzina i rodzaj gniazda z argumentów wywołania."""
+    family = {2: "inet", 10: "inet6", 17: "packet"}
+    kind = {1: "stream", 2: "dgram", 3: "raw"}
+    return "%s %s" % (family.get(a0, a0), kind.get(a1 & 0xF, a1 & 0xF))
+
+
+# Słownik czynów. Które z nich jądro ma zapisywać, mówi nadzorca przy narodzinach linii.
+# Nazwa -> reguły: [numery wywołań w kolumnach x86_64, i386, aarch64, arm; warunki na
+# argumenty; opis czynu z argumentów]. Czyn bez opisu opisują ścieżki, których dotknął.
+CALLS = {
+    "exec": [(((59, 322), (11, 358), (221, 281), (11, 387)), (), None)],  # execve, execveat
+    # mount, umount2, pivot_root, move_mount, mount_setattr
+    "mount": [(((165, 166, 155, 429, 442), (21, 52, 217, 429, 442), (40, 39, 41, 429, 442), (21, 52, 218, 429, 442)), (), None)],
+    "swap": [(((167, 168), (87, 115), (224, 225), (87, 115)), (), None)],  # swapon, swapoff
+    "module": [(((175, 313, 176), (128, 350, 129), (105, 273, 106), (128, 379, 129)), (), None)],  # init, finit, delete
+    "bpf": [(((321,), (357,), (280,), (386,)), (), None)],
+    # sięganie do cudzego procesu: ptrace, process_vm_readv, process_vm_writev, process_madvise
+    "ptrace": [(((101, 310, 311, 440), (26, 347, 348, 440), (117, 270, 271, 440), (26, 376, 377, 440)), (), None)],
+    "boot": [(((246, 320, 169), (283, 88), (104, 294, 142), (347, 401, 88)), (), None)],  # kexec_load, kexec_file_load, reboot
+    "fanotify": [(((300,), (338,), (262,), (367,)), (), None)],  # fanotify_init: podgląd cudzych odczytów
+    "setns": [(((308,), (346,), (268,), (375,)), (), None)],
+    # Każde gniazdo poza lokalnym (1) i rozmową z jądrem (16). Programy 32-bitowe tworzą
+    # gniazda też wywołaniem zbiorczym (102, z jedynką), w którym rodziny nie widać.
+    "socket": [
+        (((41,), (359,), (198,), (281,)), ((F_ARG0, NE, 1), (F_ARG0, NE, 16)), _socket_kind),
+        (((), (102,), (), (102,)), ((F_ARG0, EQ, 1),), None),
+    ],
+    # prctl z PR_SET_MM (35): proces podmienia to, co pokazuje o sobie w /proc
+    "prctl_mm": [(((157,), (172,), (167,), (172,)), ((F_ARG0, EQ, 35),), None)],
+    # Zapis do pliku albo zmiana jego atrybutów. Tu regułą nie jest wywołanie, tylko katalog.
+    "write": [],
+}
+_NAMES = {
+    (arch, nr): (name, describe)
+    for cols in AUDIT_ARCH.values() for arch, col in cols
+    for name, rules in CALLS.items() for calls, _, describe in rules for nr in calls[col]
+}
 
 
 def _audit(kind, payload=b"", dump=False):
@@ -553,28 +629,63 @@ def _audit_set(field, value):
     _audit(AUDIT_SET, struct.pack("=11I", *status))
 
 
-def _audit_rules():
-    """Reguły strażnika: każde execve i execveat, przy wyjściu z wywołania."""
+def _rule(action, calls, fields, text=b""):
+    """Reguła przy wyjściu z wywołania. `calls` to numery wywołań (None: wszystkie),
+    `fields` to warunki [pole, porównanie, wartość], a `text` to napis ostatniego z nich."""
+    # Ostatnie 16 bitów maski to nie wywołania, tylko ich klasy: jądro je zeruje.
+    mask = [0xFFFFFFFF] * 63 + [0xFFFF] if calls is None else [0] * 64
+    for nr in calls or ():
+        mask[nr // 32] |= 1 << (nr % 32)
+    cols = [[f[i] for f in fields] + [0] * (64 - len(fields)) for i in (0, 2, 1)]
+    return struct.pack("=3I64I64I64I64II", 4, action, len(fields), *mask, *cols[0], *cols[1], *cols[2], len(text)) + text
+
+
+def _is_dir(path):
+    try:
+        fd = H.open(path, os.O_PATH)
+    except OSError:
+        return False
+    try:
+        return stat.S_ISDIR(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def _audit_rules(spec):
+    """Reguły, o które prosi nadzorca. Kolejność ma znaczenie: jądro bierze pierwszą pasującą.
+
+    Najpierw wywołania: wyjątek katalogu nie może uciszyć wywołania, które tylko dotyka
+    w nim jakiejś ścieżki. Potem wyjątki, na końcu pilnowane katalogi.
+    Regułę dostaje tylko katalog, który istnieje. Wyjątki-pliki pojawiają się i znikają,
+    więc odsiewa je nadzorca.
+    """
     out = []
-    for arch, calls in AUDIT_ARCH.get(os.uname().machine, ()):
-        mask = [0] * 64
-        for nr in calls:
-            mask[nr // 32] |= 1 << (nr % 32)
-        # lista 4: wyjście z wywołania, działanie 2: zawsze, jedno pole: architektura (11) równa
-        out.append(struct.pack("=3I64I64I64I64II", 4, 2, 1, *mask, 11, *[0] * 63, arch, *[0] * 63, 0x40000000, *[0] * 63, 0))
+    for name in spec["calls"]:
+        for calls, conds, _ in CALLS[name]:
+            for arch, col in AUDIT_ARCH.get(os.uname().machine, ()):
+                if calls[col]:
+                    out.append(_rule(ALWAYS, calls[col], [(F_ARCH, EQ, arch), *conds]))
+    if "write" in spec["calls"]:
+        for d, action in [(d, NEVER) for d in spec["skip"]] + [(d, ALWAYS) for d in spec["watch"]]:
+            if _is_dir(d):
+                text = os.fsencode(d)
+                out.append(_rule(action, None, [(F_PERM, EQ, PERM_WRITE_ATTR), (F_DIR, EQ, len(text))], text))
     return out
 
 
-def audit_on():
-    """Włącza w jądrze zapis narodzin. Zmienia tylko to, czego brakuje.
+def audit_on(spec):
+    """Włącza w jądrze zapisy, o które prosi nadzorca. Zmienia tylko to, czego brakuje.
 
     Pełna kolejka ma gubić zapisy, a nie wstrzymywać procesy: strażnik tylko obserwuje.
+    Zamknięcie ustawień idzie na końcu, bo po nim nie da się już nic zmienić: wtedy
+    zostaje to, co jest, a czy to dobre ustawienia, widzi nadzorca w stanie jądra.
     """
-    rules, status = _audit_rules(), _audit_status()
+    rules, status = _audit_rules(spec), _audit_status()
     if not rules:
-        raise OSError(errno.ENOSYS, "zapis narodzin nie zna tej architektury")
-    want = {AUDIT_ENABLED: status[AUDIT_ENABLED[1]] or 1, AUDIT_BACKLOG_WAIT: 0,
-            AUDIT_BACKLOG_LIMIT: max(status[AUDIT_BACKLOG_LIMIT[1]], AUDIT_BACKLOG)}
+        raise OSError(errno.ENOSYS, "zapis audytu nie zna tej architektury")
+    if status[AUDIT_ENABLED[1]] == AUDIT_LOCKED:
+        return
+    want = {AUDIT_BACKLOG_WAIT: 0, AUDIT_BACKLOG_LIMIT: max(status[AUDIT_BACKLOG_LIMIT[1]], AUDIT_BACKLOG)}
     for field, value in want.items():
         if status[field[1]] != value:
             _audit_set(field, value)
@@ -582,11 +693,15 @@ def audit_on():
     for rule in rules:
         if rule not in have:
             _audit(AUDIT_ADD_RULE, rule)
+    enabled = AUDIT_LOCKED if spec["lock"] else status[AUDIT_ENABLED[1]] or 1
+    if status[AUDIT_ENABLED[1]] != enabled:
+        _audit_set(AUDIT_ENABLED, enabled)
 
 
 def _audit_state():
     """Ustawienia audytu jako jeden fakt: czy zapisuje, czy coś zgubił i jakie ma reguły.
-    Obca reguła potrafi wyłączyć naszą, więc liczy się cała lista."""
+    Obca reguła potrafi wyłączyć naszą, a kolejność rozstrzyga, która wygra, więc liczy się
+    cała lista tak, jak podaje ją jądro."""
     try:
         status, rules = _audit_status(), _audit(AUDIT_LIST_RULES, dump=True)
     except OSError:
@@ -594,7 +709,7 @@ def _audit_state():
     names = {"włączony": AUDIT_ENABLED, "limit": AUDIT_RATE, "kolejka": AUDIT_BACKLOG_LIMIT,
              "czekanie": AUDIT_BACKLOG_WAIT, "zgubione": AUDIT_LOST}
     facts = ["%s=%d" % (name, status[field[1]]) for name, field in names.items()]
-    return " ".join(facts + ["reguły=" + hashlib.sha256(b"".join(sorted(rules))).hexdigest()[:16]])
+    return " ".join(facts + ["reguły=" + hashlib.sha256(b"".join(rules)).hexdigest()[:16]])
 
 
 def _audit_str(value):
@@ -607,32 +722,52 @@ def _audit_str(value):
         return value
 
 
-def _birth(pending, kind, text):
-    """Przyjmuje jeden zapis audytu. Zwraca całe narodziny, gdy ten zapis je kończy.
+def _record(pending, kind, text):
+    """Przyjmuje jeden zapis audytu. Zwraca czyny, gdy ten zapis je kończy.
 
-    Narodziny to kilka zapisów o wspólnym numerze: wywołanie (kto i jaki program), wiersz
-    poleceń i znak końca. Zapisy różnych narodzin mogą się przeplatać, więc niedokończone
-    czekają w `pending`: numer -> [pid, rodzic, uid, sesja, program, wiersz poleceń].
+    Czyn to kilka zapisów o wspólnym numerze: wywołanie (kto, jaki program i co zrobił),
+    wiersz poleceń albo ścieżki, i znak końca. Zapisy różnych czynów mogą się przeplatać,
+    więc niedokończone czekają w `pending`.
+    Gotowy czyn: [nazwa, pid, rodzic, uid, sesja, program, co]. `co` to opis z argumentów
+    albo ścieżka, a czyn na kilku ścieżkach wraca raz dla każdej.
     """
     ident, _, rest = text.partition("): ")
-    words = [w.partition("=") for w in rest.split(" ")]
+    f = dict(w.split("=", 1) for w in rest.split(" ") if "=" in w)
+    ev = pending.get(ident)
     if kind == AUDIT_SYSCALL:
-        f = {k: v for k, _, v in words}
-        # Audyt opisuje wywołaniem także inne zdarzenia, np. zmianę własnych ustawień.
-        if f.get("success") == "yes" and (int(f["arch"], 16), int(f["syscall"])) in EXEC_CALLS:
-            pending[ident] = [*[int(f[k]) for k in ("pid", "ppid", "uid", "ses")], _audit_str(f["exe"]), ""]
-    elif kind == AUDIT_EXECVE and ident in pending and words[0][0] == "argc":
+        if f.get("success") == "yes":
+            # Wywołanie spoza słownika zapisała reguła katalogu: to zapis do pliku.
+            name, describe = _NAMES.get((int(f["arch"], 16), int(f["syscall"])), ("write", None))
+            head = [name, *[int(f[k]) for k in ("pid", "ppid", "uid", "ses")], _audit_str(f["exe"])]
+            what = describe(int(f["a0"], 16), int(f["a1"], 16)) if describe else ""
+            pending[ident] = {"head": head, "what": what, "cwd": "/", "paths": []}
+    elif ev is None:
+        pass
+    elif kind == AUDIT_EXECVE and "argc" in f:
+        # Argument ze spacją jądro dzieli na kawałki a1[0], a1[1]: sklejamy je bez odstępu.
         # Bardzo długi wiersz poleceń ma dalszy ciąg w następnych zapisach: i tak go obcinamy.
         argv = ""
-        for k, _, v in words[1:]:
-            if not k.endswith("_len"):
+        for k, v in f.items():
+            if k != "argc" and not k.endswith("_len"):
                 argv += ("" if "[" in k and not k.endswith("[0]") else " ") + _audit_str(v)
-        pending[ident][5] = argv[1 : ARGV_MAX + 1]
+        ev["what"] = argv[1 : ARGV_MAX + 1]
+    elif kind == AUDIT_CWD:
+        ev["cwd"] = _audit_str(f.get("cwd", "/"))
+    elif kind == AUDIT_PATH and f.get("nametype") != "PARENT":
+        # zapis przez otwarty uchwyt nie ma nazwy: zostaje sam fakt
+        name = f.get("name", "(null)")
+        ev["paths"].append("?" if name == "(null)" else os.path.normpath(os.path.join(ev["cwd"], _audit_str(name)))[:ARGV_MAX])
     elif kind == AUDIT_EOE:
-        return pending.pop(ident, None)
+        del pending[ident]
+        whats = [ev["what"]] if ev["what"] else sorted(set(ev["paths"]))
+        # Zapis bez ścieżek to nie czyn: tak audyt opisuje własne sprawy, np. zmianę ustawień.
+        if not whats and ev["head"][0] != "write":
+            whats = [""]
+        return [ev["head"] + [w] for w in whats]
+    return []
 
 
-class Births:
+class Deeds:
     """Zapisy audytu czytane przez jednego strażnika, z jego własnego gniazda."""
 
     def __init__(self):
@@ -644,8 +779,8 @@ class Births:
         self.sock.setblocking(False)
 
     def read(self, limit):
-        born, changes, over = [], [], False
-        while len(born) < limit:
+        done, changes, over = [], [], False
+        while len(done) < limit:
             try:
                 data = self.sock.recv(65536)
             except BlockingIOError:
@@ -660,29 +795,27 @@ class Births:
             if kind in (AUDIT_CONFIG_CHANGE, AUDIT_FEATURE_CHANGE):
                 changes.append(text[:200])
             else:
-                done = _birth(self.pending, kind, text)
-                if done:
-                    born.append(done)
-        return {"e": born, "c": changes, "over": over}
+                done += _record(self.pending, kind, text)
+        return {"e": done, "c": changes, "over": over}
 
 
-_births = None
+_deeds = None
 
 
-def births(limit):
-    """Narodziny od poprzedniego odczytu, zmiany ustawień audytu i to, czy jakiś zapis przepadł.
+def deeds(limit):
+    """Czyny od poprzedniego odczytu, zmiany ustawień audytu i to, czy jakiś zapis przepadł.
 
     Każdy strażnik ma własne gniazdo i widzi wszystkie zapisy od chwili, gdy je otworzył.
     Potomek odziedziczonego gniazda nie używa: dzieliłby zapisy z rodzicem.
     """
-    global _births
-    if not isinstance(limit, int) or not 0 <= limit <= BIRTHS_MAX:
+    global _deeds
+    if not isinstance(limit, int) or not 0 <= limit <= DEEDS_MAX:
         return {"err": "arg"}
-    if _births is None or _births.pid != os.getpid():
-        if _births:
-            _births.sock.close()
-        _births = Births()
-    return _births.read(limit)
+    if _deeds is None or _deeds.pid != os.getpid():
+        if _deeds:
+            _deeds.sock.close()
+        _deeds = Deeds()
+    return _deeds.read(limit)
 
 
 def mounts():
@@ -737,8 +870,8 @@ def run(task):
             return {"s": {"socks": socks(), "mods": mods(), "mounts": mounts(), "kern": kern()}}
         if op == "ima":
             return ima(task.get("skip"), task.get("max"))
-        if op == "births":
-            return births(task.get("max"))
+        if op == "deeds":
+            return deeds(task.get("max"))
     except OSError as e:
         return _err(e)
     except Exception as e:  # jedno zadanie nie może zabić strażnika
