@@ -89,6 +89,10 @@ CONTROL_CHECKS = (
     ("połączenie wychodzące", ("polaczenie-wychodzace",), "what", "1.1.1.1:53"),
     ("nowy moduł jądra", ("nowy-modul-jadra",), "what", "dummy"),
     ("jednostka systemd w /run", ("nowy-plik",), "path", "/run/systemd/transient/ctf-control-proc.service"),
+    ("czyn: uruchomienie programu spoza wzorca", ("czyn-niewyjasniony",), "path", "/tmp/ctf-control-sleep"),
+    ("czyn: interpreter z kodem w wierszu poleceń", ("czyn-niewyjasniony",), "what", "time.sleep(86400)"),
+    ("czyn: gniazdo sieciowe", ("czyn-niewyjasniony",), "what", "inet stream"),
+    ("czyn: zapis do pliku we wzorcu", ("czyn-niewyjasniony",), "what", "/etc/ctf-control-new"),
 )
 
 
