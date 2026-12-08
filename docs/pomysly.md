@@ -194,6 +194,23 @@ Dwa wnioski:
 Żywy system zmienia się sam. Strażnicy muszą wiedzieć, co jest „swoje”, i ta wiedza
 musi nadążać za zmianami. To jest prawdziwa cena zaakceptowania żywości.
 
+## Od środka: trzy warunki
+
+Pytanie: czy system może sam, bez pomocy z zewnątrz, nie dopuścić do zmiany, która po cichu się podtrzymuje?
+Root ma w nim wszystko poza jednym: pod blokadą nie zmieni jądra bez restartu.
+Zaufany rdzeń to więc jądro i strażnik, którego jądro odcina od roota.
+Żeby zmieniony stan nie mógł trwać niezauważony, muszą zajść trzy rzeczy naraz.
+
+- **Świadka nie da się przerobić.** Po narodzinach strażnik nie może zależeć od niczego, co root zapisuje, czyli od dysku.
+- **Świadek widzi zdarzenia, a nie próbki.** Stanu, z którego może ruszyć kod, nie da się wyliczyć, ale jego zmiana przechodzi przez kilka bram w jądrze: plik staje się kodem, rodzi się proces, ktoś zapisuje plik. Zapis w bramie nie ma okien między sprawdzeniami.
+- **Świadek nie ma przerw w czasie.** Restart zabija świadka, a nowy rodzi się z dysku, który ktoś zdążył posprzątać.
+
+Dane, które znany interpreter wykonuje jak kod, nie mają własnej bramy.
+Zostaje brama narodzin: każde uruchomienie programu musi być wyjaśnione, tak jak każdy plik.
+
+Wszystkie trzy warunki stoją na blokadzie jądra.
+Kto ją obejdzie, ten okłamie świadka u źródła, i od środka tego nie widać.
+
 ## Co z tego jest zbudowane
 
 | Pomysł | Stan |
@@ -206,6 +223,7 @@ musi nadążać za zmianami. To jest prawdziwa cena zaakceptowania żywości.
 | Strażnik rodzi strażnika | Jest. Z plików instancji powstaje tylko pierwszy strażnik linii. Następni są kopiami żywych, z kluczem wyliczonym z klucza rodzica, i niczego nie czytają przy tym z dysku. Rodzą się, gdy brakuje do zadanej liczby. Nowy początek linii jest alarmem. Osobnego agenta nie ma. |
 | Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |
 | Lista pomiarów jądra (IMA) | Jest, jako sama obserwacja: jądro zapisuje hash każdego pliku, który staje się kodem, a nadzorca porównuje wpisy ze wzorcem. Włączane w konfiguracji nadzorcy. Nie sprawdzone na prawdziwej instancji. |
+| Narodziny procesów | Jest, jako sama obserwacja: audyt jądra zapisuje każde `execve` z wierszem poleceń, każdy strażnik czyta zapisy z własnego gniazda, a nadzorca wymaga wyjaśnienia każdego w `birth_known`. Zdarzenie zamiast próbki, tak jak przy liście pomiarów. Sprawdzone tylko w teście na jednej maszynie. |
 | Wzajemne pilnowanie strażników | Jest, bez osobnego mechanizmu: strażnik jest procesem jak każdy inny, a nadzorca porównuje listę procesów od jednego strażnika z tym, co wie o linii. |
 | Odcięcie roota od pamięci strażników | Częściowo: lockdown i Yama włączane przy wdrożeniu. Klucz nadal leży w pamięci zwykłego procesu, nie w jądrze. |
 | Wymuszanie w jądrze (IMA z podpisami, verity) | Brak. |

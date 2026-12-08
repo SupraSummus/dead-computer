@@ -158,9 +158,12 @@ def genesis(cfg, ctx, root):
         init = common.recv(sock)
         if init["t"] != "init":
             sys.exit(2)
-        return init["guard_id"], bytearray(bytes.fromhex(init["k0"])), sock
+        guard_id, key = init["guard_id"], bytearray(bytes.fromhex(init["k0"]))
     except (OSError, common.ProtocolError, KeyError, ValueError):
         sys.exit(2)
+    if init.get("births"):
+        observe.audit_on()  # bez zapisu narodzin linia, która ma ich pilnować, nie powstaje
+    return guard_id, key, sock
 
 
 def main():

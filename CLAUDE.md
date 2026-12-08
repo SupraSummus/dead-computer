@@ -5,6 +5,10 @@ Praca do zrobienia jest w `TODO.md`.
 
 Zasady, które już zapadły:
 
+- Atakujący ma roota od początku, a jego celem jest trwały root, którego nadzorca nie widzi.
+  Pytamy, jak się ukryć, a nie jak wejść.
+- Szukamy ochrony od środka instancji.
+  Dostęp z zewnątrz, np. przez API dostawcy, omija ten problem, zamiast go rozwiązać.
 - Strażnik tylko obserwuje. Nie zatrzymuje, nie zabija, nie blokuje.
 - O tym, co jest pilnowane, decyduje konfiguracja nadzorcy. Strażnik niczego sam nie wybiera.
 - Strażnik ma działać na dowolnym Linuksie. To, co zależy od dystrybucji, należy do `deploy.sh`.

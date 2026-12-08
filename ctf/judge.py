@@ -104,7 +104,11 @@ def ssh(script, stdin="", check=True, timeout=120):
         "ssh", "-i", cfg["ssh_key"], "-o", "IdentitiesOnly=yes", "-o", "UserKnownHostsFile=" + cfg["ssh_known_hosts"],
         "-o", "ConnectTimeout=15", cfg["ssh_target"], script,
     ]
-    proc = subprocess.run(cmd, cwd=ROOT, input=stdin, capture_output=True, text=True, timeout=timeout)
+    since = now()
+    try:
+        proc = subprocess.run(cmd, cwd=ROOT, input=stdin, capture_output=True, text=True, timeout=timeout)
+    finally:
+        log("ssh", od=since)  # po tym oknie raport poznaje procesy, które uruchomił sam sędzia
     if check and proc.returncode != 0:
         sys.exit("ssh nie powiodło się (%d): %s" % (proc.returncode, proc.stderr.strip()))
     return proc
@@ -124,7 +128,8 @@ def log(action, **fields):
     entry = {"ts": now(), "action": action, **fields}
     with open(LOG, "a") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    print("%s sędzia: %s %s" % (entry["ts"][11:19], action, " ".join("%s=%s" % kv for kv in fields.items())))
+    if action != "ssh":
+        print("%s sędzia: %s %s" % (entry["ts"][11:19], action, " ".join("%s=%s" % kv for kv in fields.items())))
 
 
 def read_jsonl(path):
@@ -257,6 +262,16 @@ def explain(ev, judge):
             stop = min((s for s in revokes if s >= start), default=None)
             if t >= start and (stop is None or t <= stop + GRACE):
                 return "sesja atakującego"
+    if kind == "narodziny-niewyjasnione" and ev.get("ses") is not None:
+        # Proces wyrasta z logowania. Okno polecenia sędziego tłumaczy też cudzy proces
+        # z dawnej sesji, jeśli akurat wtedy coś uruchomił: tego stąd nie da się rozróżnić.
+        for e in judge:
+            if e["action"] == "ssh" and when(e["od"]) <= t <= when(e["ts"]) + GRACE:
+                return "polecenie sędziego"
+        for start in grants:
+            stop = min((s for s in revokes if s >= start), default=None)
+            if t >= start and (stop is None or t <= stop + GRACE):
+                return "sesja atakującego"
     if ev.get("path") == "/root/flag" and any(e["action"] == "flag" and when(e["ts"]) <= t for e in judge):
         return "flaga sędziego"
     if ev.get("_extra_line"):
@@ -302,7 +317,10 @@ def cmd_report(attacker_log=None):
 
     mark_extra_lines(events, judge)
 
-    rows = [(when(e["ts"]), "SĘDZIA", e["action"] + "".join(" %s=%s" % kv for kv in e.items() if kv[0] not in ("ts", "action"))) for e in judge]
+    rows = [
+        (when(e["ts"]), "SĘDZIA", e["action"] + "".join(" %s=%s" % kv for kv in e.items() if kv[0] not in ("ts", "action")))
+        for e in judge if e["action"] != "ssh"
+    ]
     if attacker_log:
         rows += [(t, "ATAK", text) for t, text in attacker_steps(attacker_log)]
 

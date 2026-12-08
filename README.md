@@ -17,6 +17,7 @@ Znane luki: [ctf/README.md](ctf/README.md).
 - **Wąski słownik.** Strażnik wysyła hashe i metadane, nigdy treść plików. Polityka na instancji (`agent/policy.json`) ogranicza, gdzie wolno mu zajrzeć.
 - **Zapadka kluczy.** Klucz strażnika istnieje tylko w jego pamięci i zmienia się co rundę. Restart, podmiana albo cofnięcie systemu zrywają łańcuch.
 - **Linia strażników.** Z dysku powstaje tylko pierwszy strażnik, kolejni są kopiami żywych. Nowy początek linii jest alarmem.
+- **Narodziny procesów.** Jądro zapisuje każde uruchomienie programu razem z wierszem poleceń, a nadzorca wymaga, żeby każde było wyjaśnione.
 - **Losowe rundy.** Nadzorca losuje, co, jak i kiedy strażnik sprawdzi.
 
 ## Układ repo

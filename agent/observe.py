@@ -19,7 +19,9 @@ import json
 import mmap
 import os
 import re
+import socket
 import stat
+import struct
 
 import common
 
@@ -428,6 +430,7 @@ def kern():
     except OSError:
         out["binfmt"] = None
     out["ima"] = _ima_state()
+    out["audit"] = _audit_state()
     return out
 
 
@@ -493,6 +496,194 @@ def ima(skip, limit):
     return {"n": n, "e": out}
 
 
+# --- narodziny procesów -------------------------------------------------------------
+# Jądro zapisuje każde uruchomienie programu (execve) razem z wierszem poleceń, w chwili
+# wywołania: proces nie zdąży niczego o sobie zmienić, a krótkie życie go nie ukryje.
+# Zapisy robi podsystem audytu. Strażnik czyta je z grupy rozgłoszeniowej, więc nie
+# zastępuje demona audytu i nikogo nie wstrzymuje: gdy nie nadąża, zapis przepada, a to widać.
+
+NETLINK_AUDIT = 9
+AUDIT_GET, AUDIT_SET, AUDIT_ADD_RULE, AUDIT_LIST_RULES = 1000, 1001, 1011, 1013
+AUDIT_SYSCALL, AUDIT_CONFIG_CHANGE, AUDIT_EXECVE, AUDIT_EOE, AUDIT_FEATURE_CHANGE = 1300, 1305, 1309, 1320, 1328
+NLMSG_ERROR, NLMSG_DONE = 2, 3
+NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP = 1, 4, 0x300
+# pola stanu audytu: [bit, którym się je ustawia, miejsce w odpowiedzi]
+AUDIT_ENABLED, AUDIT_RATE, AUDIT_BACKLOG_LIMIT, AUDIT_BACKLOG_WAIT, AUDIT_LOST = (1, 1), (8, 4), (16, 5), (32, 9), (64, 6)
+AUDIT_BACKLOG = 8192
+# Architektura wywołań systemowych i numery execve oraz execveat: własna maszyny i ta,
+# w której działają na niej programy 32-bitowe.
+AUDIT_ARCH = {
+    "x86_64": ((0xC000003E, (59, 322)), (0x40000003, (11, 358))),
+    "aarch64": ((0xC00000B7, (221, 281)), (0x40000028, (11, 387))),
+}
+EXEC_CALLS = {(arch, nr) for rules in AUDIT_ARCH.values() for arch, calls in rules for nr in calls}
+BIRTHS_MAX = 4000
+
+
+def _audit(kind, payload=b"", dump=False):
+    """Jedna rozmowa z audytem. Polecenie (z treścią) kończy potwierdzenie, pytanie kończy
+    odpowiedź, a wyliczanie znak końca listy."""
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_AUDIT) as s:
+        s.settimeout(5)
+        flags = NLM_F_REQUEST | (NLM_F_ACK if payload else 0) | (NLM_F_DUMP if dump else 0)
+        s.send(struct.pack("=IHHII", 16 + len(payload), kind, flags, 1, 0) + payload)
+        out = []
+        while True:
+            data = s.recv(65536)
+            while len(data) >= 16:
+                n, t = struct.unpack_from("=IH", data)
+                body, data = data[16:n], data[(n + 3) & ~3 :]
+                if t == NLMSG_ERROR and struct.unpack_from("=i", body)[0]:
+                    e = -struct.unpack_from("=i", body)[0]
+                    raise OSError(e, os.strerror(e))
+                if t not in (NLMSG_ERROR, NLMSG_DONE):
+                    out.append(body)
+                if t in (NLMSG_ERROR, NLMSG_DONE) or not (payload or dump):
+                    return out
+
+
+def _audit_status():
+    return struct.unpack_from("=11I", _audit(AUDIT_GET)[0].ljust(44, b"\0"))
+
+
+def _audit_set(field, value):
+    status = [0] * 11
+    status[0], status[field[1]] = field[0], value
+    _audit(AUDIT_SET, struct.pack("=11I", *status))
+
+
+def _audit_rules():
+    """Reguły strażnika: każde execve i execveat, przy wyjściu z wywołania."""
+    out = []
+    for arch, calls in AUDIT_ARCH.get(os.uname().machine, ()):
+        mask = [0] * 64
+        for nr in calls:
+            mask[nr // 32] |= 1 << (nr % 32)
+        # lista 4: wyjście z wywołania, działanie 2: zawsze, jedno pole: architektura (11) równa
+        out.append(struct.pack("=3I64I64I64I64II", 4, 2, 1, *mask, 11, *[0] * 63, arch, *[0] * 63, 0x40000000, *[0] * 63, 0))
+    return out
+
+
+def audit_on():
+    """Włącza w jądrze zapis narodzin. Zmienia tylko to, czego brakuje.
+
+    Pełna kolejka ma gubić zapisy, a nie wstrzymywać procesy: strażnik tylko obserwuje.
+    """
+    rules, status = _audit_rules(), _audit_status()
+    if not rules:
+        raise OSError(errno.ENOSYS, "zapis narodzin nie zna tej architektury")
+    want = {AUDIT_ENABLED: status[AUDIT_ENABLED[1]] or 1, AUDIT_BACKLOG_WAIT: 0,
+            AUDIT_BACKLOG_LIMIT: max(status[AUDIT_BACKLOG_LIMIT[1]], AUDIT_BACKLOG)}
+    for field, value in want.items():
+        if status[field[1]] != value:
+            _audit_set(field, value)
+    have = _audit(AUDIT_LIST_RULES, dump=True)
+    for rule in rules:
+        if rule not in have:
+            _audit(AUDIT_ADD_RULE, rule)
+
+
+def _audit_state():
+    """Ustawienia audytu jako jeden fakt: czy zapisuje, czy coś zgubił i jakie ma reguły.
+    Obca reguła potrafi wyłączyć naszą, więc liczy się cała lista."""
+    try:
+        status, rules = _audit_status(), _audit(AUDIT_LIST_RULES, dump=True)
+    except OSError:
+        return None
+    names = {"włączony": AUDIT_ENABLED, "limit": AUDIT_RATE, "kolejka": AUDIT_BACKLOG_LIMIT,
+             "czekanie": AUDIT_BACKLOG_WAIT, "zgubione": AUDIT_LOST}
+    facts = ["%s=%d" % (name, status[field[1]]) for name, field in names.items()]
+    return " ".join(facts + ["reguły=" + hashlib.sha256(b"".join(sorted(rules))).hexdigest()[:16]])
+
+
+def _audit_str(value):
+    """Napis z zapisu audytu: w cudzysłowie, a gdy ma spacje albo znaki specjalne, szesnastkowo."""
+    if value.startswith('"'):
+        return value.strip('"')
+    try:
+        return bytes.fromhex(value).decode("utf-8", "replace")
+    except ValueError:
+        return value
+
+
+def _birth(pending, kind, text):
+    """Przyjmuje jeden zapis audytu. Zwraca całe narodziny, gdy ten zapis je kończy.
+
+    Narodziny to kilka zapisów o wspólnym numerze: wywołanie (kto i jaki program), wiersz
+    poleceń i znak końca. Zapisy różnych narodzin mogą się przeplatać, więc niedokończone
+    czekają w `pending`: numer -> [pid, rodzic, uid, sesja, program, wiersz poleceń].
+    """
+    ident, _, rest = text.partition("): ")
+    words = [w.partition("=") for w in rest.split(" ")]
+    if kind == AUDIT_SYSCALL:
+        f = {k: v for k, _, v in words}
+        # Audyt opisuje wywołaniem także inne zdarzenia, np. zmianę własnych ustawień.
+        if f.get("success") == "yes" and (int(f["arch"], 16), int(f["syscall"])) in EXEC_CALLS:
+            pending[ident] = [*[int(f[k]) for k in ("pid", "ppid", "uid", "ses")], _audit_str(f["exe"]), ""]
+    elif kind == AUDIT_EXECVE and ident in pending and words[0][0] == "argc":
+        # Bardzo długi wiersz poleceń ma dalszy ciąg w następnych zapisach: i tak go obcinamy.
+        argv = ""
+        for k, _, v in words[1:]:
+            if not k.endswith("_len"):
+                argv += ("" if "[" in k and not k.endswith("[0]") else " ") + _audit_str(v)
+        pending[ident][5] = argv[1 : ARGV_MAX + 1]
+    elif kind == AUDIT_EOE:
+        return pending.pop(ident, None)
+
+
+class Births:
+    """Zapisy audytu czytane przez jednego strażnika, z jego własnego gniazda."""
+
+    def __init__(self):
+        self.pid = os.getpid()
+        self.pending = {}
+        self.sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_AUDIT)
+        self.sock.setsockopt(socket.SOL_SOCKET, 33, 16 << 20)  # SO_RCVBUFFORCE: zapas na czas między rundami
+        self.sock.bind((0, 1))  # grupa 1: kopie wszystkich zapisów audytu
+        self.sock.setblocking(False)
+
+    def read(self, limit):
+        born, changes, over = [], [], False
+        while len(born) < limit:
+            try:
+                data = self.sock.recv(65536)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno != errno.ENOBUFS:
+                    raise
+                over = True  # jądro nie miało gdzie odłożyć zapisu
+                continue
+            (kind,) = struct.unpack_from("=H", data, 4)
+            text = data[16:].rstrip(b"\0").decode("utf-8", "replace")
+            if kind in (AUDIT_CONFIG_CHANGE, AUDIT_FEATURE_CHANGE):
+                changes.append(text[:200])
+            else:
+                done = _birth(self.pending, kind, text)
+                if done:
+                    born.append(done)
+        return {"e": born, "c": changes, "over": over}
+
+
+_births = None
+
+
+def births(limit):
+    """Narodziny od poprzedniego odczytu, zmiany ustawień audytu i to, czy jakiś zapis przepadł.
+
+    Każdy strażnik ma własne gniazdo i widzi wszystkie zapisy od chwili, gdy je otworzył.
+    Potomek odziedziczonego gniazda nie używa: dzieliłby zapisy z rodzicem.
+    """
+    global _births
+    if not isinstance(limit, int) or not 0 <= limit <= BIRTHS_MAX:
+        return {"err": "arg"}
+    if _births is None or _births.pid != os.getpid():
+        if _births:
+            _births.sock.close()
+        _births = Births()
+    return _births.read(limit)
+
+
 def mounts():
     """Montowania widziane przez strażnika: [punkt, typ, źródło, korzeń w źródle]."""
     out = []
@@ -545,6 +736,8 @@ def run(task):
             return {"s": {"socks": socks(), "mods": mods(), "mounts": mounts(), "kern": kern()}}
         if op == "ima":
             return ima(task.get("skip"), task.get("max"))
+        if op == "births":
+            return births(task.get("max"))
     except OSError as e:
         return _err(e)
     except Exception as e:  # jedno zadanie nie może zabić strażnika

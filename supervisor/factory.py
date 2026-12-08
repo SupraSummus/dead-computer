@@ -73,5 +73,7 @@ class Factory:
             tasks.append({"op": "state"})
         if cfg["ima"] and rng.random() < 0.5:
             tasks.append({"op": "ima", "skip": ima_seen, "max": 2000})
+        if cfg["births"] and rng.random() < 0.7:
+            tasks.append({"op": "births", "max": 3000})
         rng.shuffle(tasks)
         return tasks
