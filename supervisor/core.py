@@ -292,12 +292,17 @@ class Supervisor:
         Zapis do plików jądro zapisuje pod korzeniami wzorca. O tym, czy zapis leży we wzorcu,
         rozstrzyga nadzorca (`covers`). Wyjątki przekazane jądru tylko zmniejszają ruch, więc
         idą tam jedynie te, które jądro rozumie i które nie mają w środku korzenia.
+
+        Korzeń leżący pod innym korzeniem nie dostaje własnej reguły: reguła katalogu obejmuje
+        wszystko pod nim, także inne systemy plików. Taki korzeń bywa katalogiem, którego po
+        starcie systemu jeszcze nie ma, a lista reguł ma być po każdym starcie ta sama.
         """
         cfg = self.cfg
         if not cfg["deeds"]:
             return None
         skip = [e for e in cfg["exclude"] if not set("*?") & set(e) and not any(r.startswith(e + "/") for r in cfg["roots"])]
-        return {"calls": cfg["deeds"], "watch": cfg["roots"], "skip": skip, "lock": cfg["audit_lock"]}
+        watch = [r for r in cfg["roots"] if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in cfg["roots"])]
+        return {"calls": cfg["deeds"], "watch": watch, "skip": skip, "lock": cfg["audit_lock"]}
 
     def want_birth(self, line):
         """Czy w tej rundzie ma się urodzić potomek. Linia sama dopełnia się do zadanej liczby."""
