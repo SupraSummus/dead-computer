@@ -105,7 +105,7 @@ class Line(unittest.TestCase):
             have = observe._audit(observe.AUDIT_LIST_RULES, dump=True)
             cls.addClassCleanup(audit_restore, cls.audit, [r for r in observe._audit_rules() if r not in have])
         cfg = dict(main.DEFAULTS, listen_host="127.0.0.1", listen_port=0, agent_ips=["127.0.0.1"],
-                   public_host="127.0.0.1", agent_dir=str(ROOT / "agent"), roots=[str(cls.tree)], exclude=[],
+                   public_host="127.0.0.1", agent_dir=str(ROOT / "agent"), agent_etc=str(etc), roots=[str(cls.tree)], exclude=[],
                    guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5,
                    births=bool(cls.audit), birth_known=[["/**", "** znane-narodziny"]])
         cls.sup = Supervisor(cfg, home / "state", "proba")
@@ -128,18 +128,17 @@ class Line(unittest.TestCase):
             for src in (pki / "agent.key", pki / "agent.crt", state / "pki" / "supervisor.crt"):
                 shutil.copy(src, d)
             (d / "agent.json").write_text(json.dumps({"host": "127.0.0.1", "port": cls.port}))
-        cls.env = dict(os.environ, GUARDIAN_ETC=str(etc))
-        cls.enterClassContext(unittest.mock.patch.object(common, "ETC", str(etc)))
+        cls.etc = etc
         cls.services = []
         cls.addClassCleanup(cls.stop_services)
-        cls.start_service()
+        cls.start_service(etc)
         cls.wait(lambda: len(cls.sup.born()) == GUARDS, "linia nie urosła do zadanej liczby")
 
     @classmethod
-    def start_service(cls):
-        """To, co na instancji robi systemd: uruchamia strażnika w osobnej grupie procesów."""
-        argv = [sys.executable, "-I", "-B", str(ROOT / "agent" / "guard.py")]
-        cls.services.append(subprocess.Popen(argv, env=cls.env, start_new_session=True))
+    def start_service(cls, etc):
+        """To, co na instancji robi systemd: uruchamia linię w osobnej grupie procesów."""
+        argv = [sys.executable, "-I", "-B", str(ROOT / "agent" / "guard.py"), str(etc)]
+        cls.services.append(subprocess.Popen(argv, start_new_session=True))
 
     @classmethod
     def stop_services(cls):
@@ -202,8 +201,7 @@ class Line(unittest.TestCase):
     def test_3_instances_do_not_mix(self):
         """Ten sam port, inny certyfikat: połączenie trafia do swojej instancji i tylko do niej."""
         victim = self.sup.born()[0]
-        with unittest.mock.patch.object(common, "ETC", str(self.etc_other)):
-            sock = common.connect(common.load_config())
+        sock = common.connect(common.load_config(str(self.etc_other)))
         self.addCleanup(sock.close)
         common.send(sock, {"t": "guard", "guard_id": victim.id})
         self.assertEqual(common.recv(sock)["t"], "unknown")
@@ -214,7 +212,7 @@ class Line(unittest.TestCase):
     def test_4_certificate_alone_does_not_take_a_stream(self):
         """Kto ma certyfikat instancji, ale nie klucz strażnika, nie przejmie jego połączenia."""
         victim = self.sup.born()[0]
-        sock = common.connect(common.load_config())
+        sock = common.connect(common.load_config(str(self.etc)))
         self.addCleanup(sock.close)
         common.send(sock, {"t": "guard", "guard_id": victim.id})
         self.assertEqual(common.recv(sock)["t"], "challenge")
@@ -238,10 +236,18 @@ class Line(unittest.TestCase):
         self.wait(lambda: len(self.sup.born()) == GUARDS and victim not in self.sup.born(), "linia się nie dopełniła")
         self.assertNotIn("linia-przerwana", self.kinds())
 
-    def test_7_second_line_is_an_alarm(self):
+    def test_7_new_baseline_keeps_the_line(self):
+        """Usunięty wzorzec jest zbierany od nowa przez żywą linię."""
+        line, before = self.sup.line, self.kinds().count("wzorzec-gotowy")
+        os.remove(self.sup.baseline_path)
+        self.wait(lambda: self.kinds().count("wzorzec-gotowy") > before, "nowy wzorzec nie powstał")
+        self.assertIs(self.sup.line, line)
+        self.assertEqual(len(self.sup.born()), GUARDS)
+
+    def test_8_second_line_is_an_alarm(self):
         """Nowy początek z dysku przy żywej linii: alarm, niezależnie od tego, kto go zaczął."""
         old = {g.id for g in self.sup.born()}
-        self.start_service()
+        self.start_service(self.etc)
         self.saw("linia-przerwana")
         self.wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()},
                   "nowa linia nie zastąpiła starej")

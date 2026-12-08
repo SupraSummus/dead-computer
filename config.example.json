@@ -1,4 +1,5 @@
 {
+  "name": "dom",
   "listen_port": 23799,
   "public_host": "198.51.100.20"
 }

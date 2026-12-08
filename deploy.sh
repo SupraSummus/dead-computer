@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
-# Przygotowuje instancję, wgrywa strażników i (re)startuje ich usługę. Instancję wskazuje
-# zmienna INSTANCJA (katalog instancje/NAZWA). Każdy krok można powtarzać: bez zmian w repo
-# nie zmienia nic na instancji.
+# Przygotowuje instancję, wgrywa linię strażników nadzorcy i (re)startuje jej usługę.
+# Instancję wskazuje zmienna INSTANCJA (katalog instancje/NAZWA u nadzorcy). Każdy krok
+# można powtarzać: bez zmian w repo nie zmienia nic na instancji.
+#
+# Linia leży na instancji pod nazwą swojego nadzorcy, więc kilku nadzorców nie wchodzi
+# sobie w drogę. Wspólne są utwardzenie systemu i szablon usługi.
 set -euo pipefail
+export NADZORCA=$(realpath "${NADZORCA:-$(dirname "$0")}")  # katalog nadzorcy: domyślnie repo
 cd "$(dirname "$0")"
 
 cfg() { python3 supervisor/main.py cfg "$1"; }
 TARGET=$(cfg ssh_target)
 HOST=$(cfg public_host)
 PORT=$(cfg listen_port)
+NAME=$(cfg name)
+DIR=$(cfg agent_dir)
+ETC=$(cfg agent_etc)
 SSH=(ssh -i "$(cfg ssh_key)" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(cfg ssh_known_hosts)")
 
 tar -cf - \
-  -C "$PWD/agent" common.py observe.py guard.py policy.json ima-policy guardian-agent.service \
-  -C "$PWD/instancje/$INSTANCJA/state/pki" agent.key agent.crt \
-  -C "$PWD/state/pki" supervisor.crt |
+  -C "$PWD/agent" common.py observe.py guard.py policy.json ima-policy guardian@.service \
+  -C "$NADZORCA/instancje/$INSTANCJA/state/pki" agent.key agent.crt \
+  -C "$NADZORCA/state/pki" supervisor.crt |
   "${SSH[@]}" "$TARGET" "
     set -e
     T=\$(mktemp -d)
@@ -38,15 +45,15 @@ tar -cf - \
     grep -q '\[confidentiality\]' /sys/kernel/security/lockdown ||
       echo confidentiality | sudo tee /sys/kernel/security/lockdown >/dev/null
 
-    sudo install -d -m 755 /opt/guardian
-    sudo install -d -m 700 /etc/guardian
-    sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py /opt/guardian/
-    sudo install -m 600 \$T/agent.key \$T/agent.crt \$T/supervisor.crt \$T/policy.json \$T/ima-policy /etc/guardian/
-    echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin /etc/guardian/agent.json
-    sudo install -m 644 \$T/guardian-agent.service /etc/systemd/system/
+    sudo install -d -m 755 $DIR
+    sudo install -d -m 700 $ETC
+    sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py $DIR/
+    sudo install -m 600 \$T/agent.key \$T/agent.crt \$T/supervisor.crt \$T/policy.json \$T/ima-policy $ETC/
+    echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin $ETC/agent.json
+    sudo install -m 644 \$T/guardian@.service /etc/systemd/system/
     rm -rf \$T
     sudo systemctl daemon-reload
-    sudo systemctl enable --quiet guardian-agent
-    sudo systemctl restart guardian-agent
-    systemctl is-active guardian-agent
+    sudo systemctl enable --quiet guardian@$NAME
+    sudo systemctl restart guardian@$NAME
+    systemctl is-active guardian@$NAME
   "

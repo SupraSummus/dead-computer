@@ -1,7 +1,7 @@
 """Obserwacje, które strażnik umie wykonać. To jest cały jego słownik.
 
 Na zewnątrz wychodzą tylko hashe i metadane, nigdy treść plików. Ścieżki spoza
-/etc/guardian/policy.json są odrzucane, więc o zasięgu decyduje właściciel instancji.
+policy.json w katalogu ustawień linii są odrzucane, więc o zasięgu decyduje właściciel instancji.
 O procesach wychodzi też wiersz poleceń, a o połączeniach adresy obu końców.
 
 Strażnik nie chodzi po ścieżkach od korzenia. Przy narodzinach linii otwiera uchwyt do
@@ -23,7 +23,6 @@ import socket
 import stat
 import struct
 
-import common
 
 CHUNK = 1 << 20
 ARGV_MAX = 512
@@ -133,15 +132,17 @@ def _text(path, limit=-1):
     return _read(path, limit).decode("utf-8", "replace")
 
 
-def _load_policy():
+ALLOW = ()  # dopóki linia nie wczyta swojej polityki, nie wolno czytać niczego
+
+
+def load_policy(etc):
+    """Zasięg odczytu z policy.json w katalogu ustawień linii. Raz, przy jej narodzinach."""
+    global ALLOW
     try:
-        allow = json.loads(_read(common.ETC + "/policy.json"))["allow"]
+        allow = json.loads(_read(etc + "/policy.json"))["allow"]
     except (OSError, ValueError, KeyError, TypeError):
-        return ()
-    return tuple(a.rstrip("/") + "/" for a in allow if isinstance(a, str) and a.startswith("/"))
-
-
-ALLOW = _load_policy()
+        return
+    ALLOW = tuple(a.rstrip("/") + "/" for a in allow if isinstance(a, str) and a.startswith("/"))
 
 
 def allowed(path):

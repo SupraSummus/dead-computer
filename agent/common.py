@@ -3,14 +3,11 @@
 import hashlib
 import hmac
 import json
-import os
 import socket
 import ssl
 import struct
 
 MAX_FRAME = 4 * 1024 * 1024
-# Katalog ustawień strażnika. Zmienna jest dla testów: na instancji zostaje domyślny.
-ETC = os.environ.get("GUARDIAN_ETC", "/etc/guardian")
 
 
 class ProtocolError(Exception):
@@ -92,12 +89,13 @@ def proof(auth, nonce, pid, start):
 # --- strona strażnika ------------------------------------------------------------------
 
 
-def load_config():
-    with open(ETC + "/agent.json") as f:
+def load_config(etc):
+    """Ustawienia linii z jej katalogu: adres nadzorcy i certyfikaty."""
+    with open(etc + "/agent.json") as f:
         cfg = json.load(f)
-    cfg.setdefault("ca", ETC + "/supervisor.crt")
-    cfg.setdefault("cert", ETC + "/agent.crt")
-    cfg.setdefault("key", ETC + "/agent.key")
+    cfg.setdefault("ca", etc + "/supervisor.crt")
+    cfg.setdefault("cert", etc + "/agent.crt")
+    cfg.setdefault("key", etc + "/agent.key")
     return cfg
 
 

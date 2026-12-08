@@ -2,7 +2,7 @@
 """Nadzorca: jeden proces i jeden port dla wszystkich instancji.
 
     python3 supervisor/main.py pki              # certyfikat nadzorcy i każdej instancji
-    INSTANCJA=nazwa ./deploy.sh                 # strażnicy na instancję
+    INSTANCJA=nazwa ./deploy.sh                 # linia strażników na instancję
     python3 supervisor/main.py serve            # nasłuch; instancja bez wzorca najpierw go zbiera
 
 Wymagania wobec instancji: Linux 5.6 lub nowszy (openat2) i Python 3. Reszta jest
@@ -10,13 +10,19 @@ ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`, narodziny 
 w `births`.
 
 Instancja to katalog instancje/NAZWA z własnym config.json i state/ (wzorzec, dziennik
-zdarzeń, certyfikat strażników). W config.json w repo są ustawienia wspólne: adres i port
-nadzorcy oraz wszystko, co ma być takie samo dla każdej instancji. Ustawienie instancji
+zdarzeń, certyfikat strażników). W config.json nadzorcy są ustawienia wspólne: jego nazwa,
+adres i port oraz wszystko, co ma być takie samo dla każdej instancji. Ustawienie instancji
 ma pierwszeństwo. Wzory: config.example.json i instancje.example/.
 
-Nowy wzorzec: usuń instancje/NAZWA/state/baseline.json i uruchom serve.
-Wzorzec zbieraj na systemie, który działa dłużej niż `proc_age`: młodsze procesy do niego
-nie wchodzą.
+Instancję może pilnować kilku nadzorców. Każdy ma na niej własną linię strażników pod
+swoją nazwą, a cudza linia jest dla niego zwykłą usługą ze wzorca.
+
+Nowy wzorzec: usuń instancje/NAZWA/state/baseline.json. Działający nadzorca zbierze go
+od nowa, bez przerywania linii. Wzorzec zbieraj na systemie, który działa dłużej niż
+`proc_age`: młodsze procesy do niego nie wchodzą.
+
+Katalogiem nadzorcy (config.json, state/, instancje/) jest repo. Zmienna NADZORCA wskazuje
+inny: tak z jednej maszyny przygotowuje się nadzorców, którzy będą działać gdzie indziej.
 """
 
 import asyncio
@@ -27,14 +33,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-STATE = ROOT / "state"
-INSTANCES = ROOT / "instancje"
+HOME = Path(os.environ.get("NADZORCA") or ROOT).resolve()
+STATE = HOME / "state"
+INSTANCES = HOME / "instancje"
 
 DEFAULTS = {
     "listen_host": "0.0.0.0",
     "listen_port": 23799,
     "agent_ips": [],
-    "agent_dir": "/opt/guardian",
     # Listy ścieżek są wzorcami: `*` i `?` nie przechodzą przez `/`, `**` przechodzi.
     #
     # Wzorzec obejmuje cały dysk. Wyjątki to to, co zmienia się samo w zdrowym systemie:
@@ -123,10 +129,15 @@ def instance_home():
 
 def load_config(home=None):
     cfg = dict(DEFAULTS)
-    for d in (ROOT, home):
+    for d in (HOME, home):
         if d and (d / "config.json").exists():
             with open(d / "config.json") as f:
                 cfg.update(json.load(f))
+    if "name" not in cfg:
+        sys.exit("config.json: brak nazwy nadzorcy (name)")
+    # Kod i ustawienia linii leżą na instancji pod nazwą jej nadzorcy.
+    cfg.setdefault("agent_dir", "/opt/guardian/" + cfg["name"])
+    cfg.setdefault("agent_etc", "/etc/guardian/" + cfg["name"])
     return cfg
 
 

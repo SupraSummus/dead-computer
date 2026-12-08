@@ -10,6 +10,7 @@ wartość jest sprawdzana przed użyciem, a błąd formatu jest zdarzeniem, nie 
 import asyncio
 import hmac
 import json
+import os
 import random
 import secrets
 import ssl
@@ -164,6 +165,7 @@ class Supervisor:
         self.line = None
         self.rounds = 0
         self.counter = 0
+        self.enrolling = asyncio.Lock()
         mode = "pilnowanie" if self.baseline else "brak wzorca, pierwszy strażnik go zbierze"
         self.events.emit("INFO", "instancja-start", tryb=mode)
 
@@ -317,9 +319,10 @@ class Supervisor:
 
     async def guard_life(self, line, g):
         try:
-            if self.baseline is None:
-                await self.enroll(g)
             while True:
+                async with self.enrolling:
+                    if not os.path.exists(self.baseline_path):  # nie było go albo właściciel go usunął
+                        await self.enroll(line, g)
                 tasks = self.factory.tasks(line.ima_seen)
                 if self.want_birth(line):
                     tasks.append(self.announce_birth(line, g))
@@ -421,8 +424,9 @@ class Supervisor:
 
     # --- zbieranie wzorca ---------------------------------------------------------------
 
-    async def enroll(self, g):
-        """Pierwszy strażnik zbiera wzorzec tymi samymi zadaniami, których potem pilnuje."""
+    async def enroll(self, line, g):
+        """Strażnik zbiera wzorzec tymi samymi zadaniami, których potem pilnuje. Reszta linii
+        w tym czasie czeka."""
         cfg, timeout = self.cfg, self.cfg["enroll_timeout"]
         self.events.emit("INFO", "wzorzec-start", guard=g.id, roots=",".join(cfg["roots"]))
         b = Baseline(cfg["roots"], cfg["exclude"], cfg["argv_free"])
@@ -456,6 +460,7 @@ class Supervisor:
             self.events.emit("WARN", "wzorzec-pominiety-proces", path=p["exe"], what=p["argv"][:200], age=p["age"])
         b.index()
         b.save(self.baseline_path)
+        line.proc_ids = None  # ciągłość procesów liczymy od nowego wzorca
         self.baseline = b
         self.factory = Factory(cfg, b, self.rng)
         self.events.emit(
@@ -500,8 +505,9 @@ class Supervisor:
         return []  # narodziny: potomek zgłasza się sam, a wynik rodzica jest tylko potwierdzeniem
 
     def is_guard(self, p):
-        """Proces z kodem strażnika. Czy należy do linii, wie tylko nadzorca."""
-        return p.get("argv", "").endswith(" " + self.cfg["agent_dir"] + "/guard.py")
+        """Proces z kodem strażnika tego nadzorcy. Czy należy do linii, wie tylko nadzorca.
+        Strażnik innego nadzorcy jest zwykłym procesem i ocenia go wzorzec."""
+        return p.get("argv", "").endswith(" %s/guard.py %s" % (self.cfg["agent_dir"], self.cfg["agent_etc"]))
 
     def check_line(self, line, procs, asked):
         """Linia i procesy z kodem strażnika mają być tym samym zbiorem.

@@ -12,6 +12,11 @@ plików strażnika albo interpretera nie daje wpływu na nowe pokolenie.
 
 Proces uruchomiony przez system sam nie jest strażnikiem. Rodzi pierwszego i czeka, aż
 linia wygaśnie: wtedy kończy pracę, system uruchamia go ponownie i zaczyna się nowa linia.
+
+    guard.py KATALOG
+
+KATALOG to ustawienia linii: adres jej nadzorcy i certyfikaty. Instancja może mieć kilka
+linii, po jednej na nadzorcę. Każda jest osobnym zestawem procesów z własnym kluczem.
 """
 
 import ctypes
@@ -177,7 +182,9 @@ def main():
         except ChildProcessError:
             sys.exit(1)  # linia wygasła
     libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)  # bez zrzutów pamięci; potomkowie to dziedziczą
-    cfg = common.load_config()
+    etc = sys.argv[1]
+    observe.load_policy(etc)
+    cfg = common.load_config(etc)
     ctx = common.context(cfg)
     guard_id, key, sock = genesis(cfg, ctx, root)
     sys.meta_path.insert(0, Sealed)

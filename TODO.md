@@ -29,6 +29,8 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 - Politykę IMA ładuje usługa, zawsze, a zapis narodzin włącza strażnik, gdy nadzorca o to poprosi.
   Wybrać jedną drogę dla obu.
 - Gdy `births` przejdzie kalibrację: sprawdzić, czy ocena wiersza poleceń po `proc_age` wykrywa jeszcze coś, czego narodziny nie widzą.
+- Test linii działa bez roota, więc strażnicy nie widzą w nim wierszy poleceń innych strażników.
+  To, że cudza linia nie jest fałszywym strażnikiem, sprawdza dziś tylko prawdziwa instancja.
 
 ## Proste sprawdzenia do dopisania
 
