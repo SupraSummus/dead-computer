@@ -61,7 +61,7 @@ strażników. Dlatego restart robi sędzia w chwili, której atakujący nie zna.
 ## Przebieg
 
 ```bash
-python3 supervisor/main.py pki
+python3 supervisor/main.py keys
 ```
 
 ```bash
@@ -172,8 +172,8 @@ Po analizie od strony atakującego zmieniła się budowa, a nie lista sprawdzeń
 | Klasa ataku | Zmiana |
 |---|---|
 | Podmiana kodu strażnika, interpretera albo bibliotek przed narodzinami nowego strażnika | Strażnik rodzi się ze strażnika: tylko pierwszy w linii powstaje z dysku, a `linia-przerwana` zgłasza każdy kolejny taki początek |
-| Przejęcie strumienia strażnika samym certyfikatem z dysku, podgląd zadań rundy | Każde połączenie strażnika wymaga dowodu znajomości klucza: `falszywy-dowod` |
-| Drugi zestaw strażników uruchomiony z certyfikatem instancji | Początek linii jest jeden: każdy następny to `linia-przerwana` |
+| Przejęcie strumienia strażnika samym kluczem instancji z dysku, podgląd zadań rundy | Połączenie strażnika jest szyfrowane kluczem z jego pamięci: `falszywy-dowod` |
+| Drugi zestaw strażników uruchomiony z kluczem instancji | Początek linii jest jeden: każdy następny to `linia-przerwana` |
 | Montowanie albo FUSE na pilnowanej ścieżce lub na `/proc` | Odczyt względem uchwytów, bez przechodzenia przez montowania: taki odczyt kończy się błędem `EXDEV` |
 | Kod uruchomiony między próbkami: krótki proces, plik podmieniony na czas odczytu | Lista pomiarów IMA: wpis powstaje w jądrze w chwili użycia pliku (`ima-nieznany-kod`, `ima-zmieniony-kod`) |
 | Znany interpreter z obcym wierszem poleceń, uruchamiany co chwilę przez coś, co żyje tylko w pamięci, np. timer systemd bez pliku | Narodziny procesów, czyli czyn `exec` w `deeds`: jądro zapisuje każde uruchomienie programu, a niewyjaśnione to `czyn-niewyjasniony` |

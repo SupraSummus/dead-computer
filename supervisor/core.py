@@ -13,7 +13,6 @@ import json
 import os
 import random
 import secrets
-import ssl
 import sys
 import time
 from datetime import datetime
@@ -40,8 +39,24 @@ class GuardLost(Exception):
 
 
 async def read_frame(reader):
-    n = common.frame_len(await reader.readexactly(4))
-    return common.parse(await reader.readexactly(n))
+    return await reader.readexactly(common.frame_len(await reader.readexactly(4)))
+
+
+class Stream:
+    """Zaszyfrowane połączenie z jednym strażnikiem, od strony nadzorcy."""
+
+    def __init__(self, reader, writer, channel):
+        self.reader, self.writer, self.channel = reader, writer, channel
+
+    async def send(self, msg):
+        self.writer.write(self.channel.seal(msg))
+        await self.writer.drain()
+
+    async def recv(self):
+        return self.channel.open(await read_frame(self.reader))
+
+    def close(self):
+        self.writer.close()
 
 
 class Events:
@@ -70,10 +85,10 @@ class Guard:
 
     def __init__(self, gid, key, origin, expires):
         self.id, self.key, self.origin = gid, key, origin
-        self.auth = common.derive(key, b"auth")  # dowód tożsamości przy każdym połączeniu
+        self.auth = common.derive(key, b"auth")  # sekret każdego połączenia tego strażnika
         self.expires = expires  # do kiedy zapowiedziany strażnik ma się zgłosić
         self.pid = self.start = self.since = None
-        self.reader = self.writer = None
+        self.stream = None
         self.seq = 0
         self.rounds = 0
         self.reconnected = asyncio.Event()
@@ -99,23 +114,16 @@ class Line:
 
 
 class Front:
-    """Jeden nasłuch dla wszystkich instancji. Instancję poznajemy po certyfikacie, którym się
-    przedstawia, a adres musi być jednym z jej adresów."""
+    """Jeden nasłuch dla wszystkich instancji. Instancję poznajemy po nazwie linii z powitania,
+    a adres musi być jednym z jej adresów. Nazwa niczego nie dowodzi: dowodem jest dopiero
+    pierwsza zaszyfrowana ramka."""
 
     def __init__(self, cfg, state_dir, instances):
         self.cfg = cfg
         self.instances = instances
         self.events = Events(Path(state_dir) / "events.jsonl")
-        pki = Path(state_dir) / "pki"
-        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        self.tls.minimum_version = ssl.TLSVersion.TLSv1_3
-        self.tls.verify_mode = ssl.CERT_REQUIRED
-        self.tls.load_cert_chain(pki / "supervisor.crt", pki / "supervisor.key")
-        self.by_cert = {}
-        for sup in instances:
-            crt = sup.state / "pki" / "agent.crt"
-            self.tls.load_verify_locations(crt)
-            self.by_cert[ssl.PEM_cert_to_DER_cert(crt.read_text().strip())] = sup
+        self.key = common.private((Path(state_dir) / "keys" / "supervisor.key").read_text().strip())
+        self.by_line = {common.line_id(sup.instance_key): sup for sup in instances}
 
     async def serve(self):
         server = await asyncio.start_server(self.on_conn, self.cfg["listen_host"], self.cfg["listen_port"])
@@ -132,23 +140,27 @@ class Front:
     async def on_conn(self, reader, writer):
         ip = writer.get_extra_info("peername")[0]
         if not any(ip in s.cfg["agent_ips"] for s in self.instances):
-            # port jest wystawiony na świat: obcy adres odpada jeszcze przed TLS
+            # port jest wystawiony na świat: obcy adres odpada, zanim cokolwiek przeczytamy
             self.events.emit("WARN", "obce-polaczenie", dedupe=("ip", ip), ip=ip)
             writer.close()
             return
         try:
-            await writer.start_tls(self.tls, ssl_handshake_timeout=10)
+            hello = common.parse(await asyncio.wait_for(read_frame(reader), 10))
         except (*IO_ERRORS, asyncio.TimeoutError) as e:
             self.events.emit("WARN", "nieudane-polaczenie", ip=ip, why=type(e).__name__)
             writer.close()
             return
-        # Certyfikat instancji umie podpisać następny, więc zaufany łańcuch to jeszcze nie ona sama.
-        sup = self.by_cert.get(writer.get_extra_info("ssl_object").getpeercert(True))
+        line = hello.get("line")
+        sup = self.by_line.get(line) if isinstance(line, str) else None
         if sup is None or ip not in sup.cfg["agent_ips"]:
             self.events.emit("WARN", "obce-polaczenie", dedupe=("ip", ip), ip=ip, instancja=sup and sup.name)
             writer.close()
             return
-        await sup.on_conn(reader, writer, ip)
+        try:
+            await sup.on_conn(reader, writer, hello, self.key)
+        except (*IO_ERRORS, asyncio.TimeoutError) as e:
+            sup.events.emit("WARN", "nieudane-polaczenie", ip=ip, why=type(e).__name__)
+            writer.close()
 
 
 class Supervisor:
@@ -158,6 +170,7 @@ class Supervisor:
         self.state = Path(state_dir)
         self.rng = random.SystemRandom()
         self.events = Events(self.state / "events.jsonl", name)
+        self.instance_key = bytes.fromhex((self.state / "keys" / "instance.key").read_text().strip())
         self.baseline_path = str(self.state / "baseline.json")
         self.baseline = Baseline.load(self.baseline_path)
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
@@ -175,22 +188,38 @@ class Supervisor:
 
     # --- sieć -----------------------------------------------------------------------
 
-    async def on_conn(self, reader, writer, ip):
-        try:
-            hello = await asyncio.wait_for(read_frame(reader), 10)
-        except (*IO_ERRORS, asyncio.TimeoutError) as e:
-            self.events.emit("WARN", "nieudane-polaczenie", ip=ip, why=type(e).__name__)
+    async def on_conn(self, reader, writer, hello, key):
+        """Powitanie i pierwsza zaszyfrowana ramka. Początek linii stoi na kluczu instancji.
+        Każde inne połączenie stoi na kluczu, który istnieje tylko w pamięci strażnika:
+        klucz instancji tu nie wystarcza, bo root może go przeczytać z dysku.
+        """
+        line, gid = self.line, hello.get("guard")
+        g = line.guards.get(gid) if line and isinstance(gid, str) else None
+        if gid is not None and g is None:
+            # zwykle strażnik sprzed restartu nadzorcy albo z poprzedniej linii: jego klucza już nie znamy
+            self.events.emit("WARN", "nieznany-straznik", guard=str(gid)[:16])
+            writer.write(common.pack({"t": "unknown"}))
             writer.close()
             return
+        reply, channel = common.answer(hello, g.auth if g else self.instance_key, key)
+        stream = Stream(reader, writer, channel)
+        writer.write(common.pack(reply))
+        await writer.drain()
         try:
-            if hello["t"] == "genesis":
-                await self.genesis(reader, writer, hello)
-            elif hello["t"] == "guard":
-                await self.guard_prove(reader, writer, hello)
-            else:
-                writer.close()
-        except IO_ERRORS:
+            me = await asyncio.wait_for(stream.recv(), 10)
+        except common.ProtocolError:
+            if g:
+                self.events.emit("ALARM", "falszywy-dowod", guard=g.id)
+            raise
+        pid, start, holder = me.get("pid"), me.get("start"), me.get("root", 0)
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (pid, start, holder)):
             writer.close()
+        elif g is None:
+            await self.genesis(stream, pid, start, holder)
+        elif line.guards.get(g.id) is not g:
+            writer.close()  # w czasie powitania strażnik albo cała linia przestały istnieć
+        else:
+            self.attach(line, g, pid, start, stream)
 
     async def ticker(self):
         n = 0
@@ -229,42 +258,36 @@ class Supervisor:
         line.guards[g.id] = g
         return g
 
-    def attach(self, line, g, pid, start, reader, writer):
+    def attach(self, line, g, pid, start, stream):
         """Daje strażnikowi połączenie. Pierwsze ustala, którym jest procesem; każde następne
         musi przyjść z tego samego."""
         if g.pid is None:
             g.pid, g.start, g.since = pid, start, time.monotonic()
             line.kin.add(pid)
-            g.reader, g.writer = reader, writer
+            g.stream = stream
             self.events.emit("INFO", "straznik-start", guard=g.id, pid=pid, z=g.origin)
             g.task = asyncio.create_task(self.guard_life(line, g))
         elif (pid, start) == (g.pid, g.start):
             self.drop_stream(g)
-            g.reader, g.writer = reader, writer
+            g.stream = stream
             g.reconnected.set()
         else:
             self.events.emit("ALARM", "straznik-podmieniony", what=g.id, pid=pid)
-            writer.close()
+            stream.close()
 
-    async def genesis(self, reader, writer, hello):
+    async def genesis(self, stream, pid, start, holder):
         """Początek linii: jedyny strażnik, który powstaje z plików instancji i dostaje klucz
-        na słowo certyfikatu. Dlatego każdy początek poza pierwszym jest alarmem: poprzednia
+        na słowo klucza z dysku. Dlatego każdy początek poza pierwszym jest alarmem: poprzednia
         linia przepadła razem ze swoją ciągłością, niezależnie od tego, kto zaczyna nową.
         """
-        pid, start, holder = hello.get("pid"), hello.get("start"), hello.get("root")
-        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (pid, start, holder)):
-            writer.close()
-            return
         if self.line is not None:
             self.events.emit("ALARM", "linia-przerwana", guards=len(self.born()), pid=pid)
             for g in self.born():
                 g.task.cancel()
         line = self.line = Line(holder)
         g = self.expect(line, secrets.token_bytes(32), "dysk")
-        init = {"t": "init", "guard_id": g.id, "k0": g.key.hex(), "audit": self.audit_spec()}
-        writer.write(common.pack(init))
-        await writer.drain()
-        self.attach(line, g, pid, start, reader, writer)
+        await stream.send({"t": "init", "guard_id": g.id, "k0": g.key.hex(), "audit": self.audit_spec()})
+        self.attach(line, g, pid, start, stream)
 
     def audit_spec(self):
         """Które zapisy jądra ma włączyć pierwszy strażnik linii.
@@ -278,38 +301,6 @@ class Supervisor:
             return None
         skip = [e for e in cfg["exclude"] if not set("*?") & set(e) and not any(r.startswith(e + "/") for r in cfg["roots"])]
         return {"calls": cfg["deeds"], "watch": cfg["roots"], "skip": skip, "lock": cfg["audit_lock"]}
-
-    async def guard_prove(self, reader, writer, hello):
-        """Każde połączenie strażnika po początku linii: nowo narodzonego i wracającego po zerwaniu.
-
-        Sam certyfikat instancji tu nie wystarcza, bo root może go przeczytać z dysku.
-        Trzeba odpowiedzieć na świeżą liczbę kluczem, który istnieje tylko w pamięci strażnika.
-        """
-        line, gid = self.line, hello.get("guard_id")
-        g = line.guards.get(gid) if line and isinstance(gid, str) else None
-        if g is None:
-            # zwykle strażnik sprzed restartu nadzorcy albo z poprzedniej linii: jego klucza już nie znamy
-            self.events.emit("WARN", "nieznany-straznik", guard=str(gid)[:16])
-            writer.write(common.pack({"t": "unknown"}))
-            writer.close()
-            return
-        nonce = secrets.token_hex(16)
-        writer.write(common.pack({"t": "challenge", "nonce": nonce}))
-        try:
-            await writer.drain()
-            msg = await asyncio.wait_for(read_frame(reader), 10)
-        except (*IO_ERRORS, asyncio.TimeoutError):
-            writer.close()
-            return
-        pid, start, sig = msg.get("pid"), msg.get("start"), msg.get("mac")
-        good = isinstance(sig, str) and hmac.compare_digest(common.proof(g.auth, nonce, pid, start).encode(), sig.encode())
-        if not good or not isinstance(pid, int) or not isinstance(start, int):
-            self.events.emit("ALARM", "falszywy-dowod", guard=g.id)
-            writer.close()
-        elif line.guards.get(g.id) is not g:
-            writer.close()  # w czasie dowodu strażnik albo cała linia przestały istnieć
-        else:
-            self.attach(line, g, pid, start, reader, writer)
 
     def want_birth(self, line):
         """Czy w tej rundzie ma się urodzić potomek. Linia sama dopełnia się do zadanej liczby."""
@@ -328,9 +319,9 @@ class Supervisor:
         if g.rtask is not None:
             g.rtask.cancel()
             g.rtask = None
-        if g.writer is not None:
-            g.writer.close()
-        g.reader = g.writer = None
+        if g.stream is not None:
+            g.stream.close()
+        g.stream = None
 
     async def guard_life(self, line, g):
         try:
@@ -404,7 +395,6 @@ class Supervisor:
         Po `timeout` sekundach bez raportu podnosi alarm ciszy, ale czeka dalej: raport
         z dobrym podpisem po przerwie dowodzi, że to wciąż ten sam strażnik.
         """
-        frame = common.pack(rnd)
         t0 = time.monotonic()
         alarm_at, lost_at = t0 + timeout, t0 + max(timeout, self.cfg["give_up"])
         silent, sent_to = False, None
@@ -416,7 +406,7 @@ class Supervisor:
                 silent = True
                 self.events.emit("ALARM", "cisza", guard=g.id, seq=rnd["seq"], po="%ds" % timeout)
             limit = (lost_at if silent else alarm_at) - now
-            cur = g.writer
+            cur = g.stream
             if cur is None:
                 try:
                     await asyncio.wait_for(g.reconnected.wait(), limit)
@@ -426,12 +416,11 @@ class Supervisor:
                 continue
             try:
                 if sent_to is not cur:
-                    cur.write(frame)
-                    await cur.drain()
+                    await cur.send(rnd)  # każde połączenie szyfruje rundę własnym kluczem
                     sent_to = cur
                 rt = g.rtask
                 if rt is None:
-                    rt = g.rtask = asyncio.ensure_future(read_frame(g.reader))
+                    rt = g.rtask = asyncio.ensure_future(cur.recv())
                 done, _ = await asyncio.wait({rt}, timeout=limit)
                 if not done:
                     continue
@@ -441,7 +430,7 @@ class Supervisor:
                     continue
                 msg = rt.result()
             except IO_ERRORS as e:
-                if g.writer is cur:
+                if g.stream is cur:
                     self.drop_stream(g)
                     self.events.emit("WARN", "zerwane-polaczenie", guard=g.id, why=type(e).__name__)
                 continue

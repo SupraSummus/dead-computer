@@ -287,7 +287,7 @@ def explain(ev, judge):
 
 def mark_extra_lines(events, judge):
     """Restart instancji tłumaczy jeden nowy początek linii strażników. Drugi w tym samym
-    oknie mógł wysłać każdy, kto ma certyfikat instancji z dysku, więc zostaje niewyjaśniony."""
+    oknie mógł wysłać każdy, kto ma klucz instancji z dysku, więc zostaje niewyjaśniony."""
     for e in judge:
         if e["action"] != "reboot":
             continue

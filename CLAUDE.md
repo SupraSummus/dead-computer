@@ -1,6 +1,6 @@
 # Wskazówki do pracy w tym repo
 
-Test całości: `python3 -m unittest discover tests` (Linux 5.6+, openssl, kilka sekund).
+Test całości: `python3 -m unittest discover tests` (Linux 5.6+, biblioteka `cryptography`, kilka sekund).
 Jako root test sprawdza też zapisy jądra (audyt); bez roota te testy są pomijane.
 Praca do zrobienia jest w `TODO.md`.
 

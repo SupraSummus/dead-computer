@@ -1,11 +1,19 @@
-"""Części wspólne nadzorcy i strażnika: ramki, zapadka kluczy, połączenie TLS strażnika."""
+"""Części wspólne nadzorcy i strażnika: ramki, szyfrowane połączenie, zapadka kluczy.
+
+Protokół nie używa TLS ani certyfikatów. Połączenie zaczyna się od jawnego powitania
+z jednorazowymi kluczami X25519, a każda następna ramka jest zaszyfrowana kluczem, który
+wynika z tej wymiany i z sekretu znanego obu stronom.
+"""
 
 import hashlib
 import hmac
 import json
 import socket
-import ssl
 import struct
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
 MAX_FRAME = 4 * 1024 * 1024
 
@@ -17,16 +25,21 @@ class ProtocolError(Exception):
 # --- ramki: 4 bajty długości + JSON -------------------------------------------------
 
 
-def pack(msg):
+def dump(msg):
     data = json.dumps(msg, separators=(",", ":")).encode()
     if len(data) > MAX_FRAME:
         raise ProtocolError("ramka za duża")
+    return data
+
+
+def pack(msg):
+    data = dump(msg)
     return struct.pack(">I", len(data)) + data
 
 
 def frame_len(header):
     (n,) = struct.unpack(">I", header)
-    if n > MAX_FRAME:
+    if n > MAX_FRAME + 16:  # szyfrogram jest o 16 bajtów dłuższy od treści
         raise ProtocolError("ramka za duża")
     return n
 
@@ -77,46 +90,133 @@ def advance(key, body):
 
 
 def derive(key, label):
-    """Klucz pochodny: do dowodu tożsamości strażnika i dla jego potomka."""
+    """Klucz pochodny: sekret połączeń strażnika, klucz jego potomka, klucze kierunków."""
     return hmac.new(key, b"derive:" + label, hashlib.sha256).digest()
 
 
-def proof(auth, nonce, pid, start):
-    """Dowód, że po drugiej stronie jest strażnik znający klucz, a nie ktoś z samym certyfikatem."""
-    return mac(auth, canonical({"nonce": nonce, "pid": pid, "start": start}).encode())
+# --- szyfrowane połączenie ------------------------------------------------------------
+# Strażnik: {"t": "hello", "line": ..., "guard": ..., "e": ...}, jawnie.
+# Nadzorca: {"t": "hello", "e": ...} albo {"t": "unknown"}, jawnie.
+# Dalej tylko ramki zaszyfrowane. Pierwszą wysyła strażnik: kto umie ją złożyć, ten zna sekret.
+#
+# Każde połączenie powstaje tak samo. Różni się tylko sekret: przy początku linii jest nim
+# klucz instancji z dysku, a potem klucz, który istnieje tylko w pamięci strażnika.
 
 
-# --- strona strażnika ------------------------------------------------------------------
+def keypair():
+    """Klucz X25519: prywatny jako obiekt, publiczny jako tekst szesnastkowy."""
+    priv = X25519PrivateKey.generate()
+    return priv, priv.public_key().public_bytes_raw().hex()
+
+
+def private(text):
+    return X25519PrivateKey.from_private_bytes(bytes.fromhex(text))
+
+
+def shared(priv, peer):
+    try:
+        return priv.exchange(X25519PublicKey.from_public_bytes(bytes.fromhex(peer)))
+    except (ValueError, TypeError):
+        raise ProtocolError("zły klucz w powitaniu")
+
+
+def session(secret, guard_e, supervisor_e, dh):
+    """Klucz połączenia: z sekretu obu stron, obu jednorazowych kluczy i wyników wymiany.
+
+    Wymiany są dwie. Jednorazowa z jednorazową: sekret odczytany z dysku nie wystarcza do
+    odczytania podsłuchanego połączenia. Jednorazowa ze stałym kluczem nadzorcy: kto zna
+    sekret, nadal nie podszyje się pod nadzorcę.
+    """
+    return hmac.new(secret, b"session" + bytes.fromhex(guard_e) + bytes.fromhex(supervisor_e) + dh, hashlib.sha256).digest()
+
+
+class Channel:
+    """Jedna strona zaszyfrowanego połączenia. Każdy kierunek ma własny klucz i licznik ramek."""
+
+    def __init__(self, secret, guard_side):
+        keys = [ChaCha20Poly1305(derive(secret, label)) for label in (b"guard", b"supervisor")]
+        self.out, self.inn = keys if guard_side else reversed(keys)
+        self.sent = self.got = 0
+
+    def seal(self, msg):
+        """Gotowa ramka: 4 bajty długości i szyfrogram."""
+        data = self.out.encrypt(self.sent.to_bytes(12, "big"), dump(msg), None)
+        self.sent += 1
+        return struct.pack(">I", len(data)) + data
+
+    def open(self, data):
+        try:
+            data = self.inn.decrypt(self.got.to_bytes(12, "big"), data, None)
+        except InvalidTag:
+            raise ProtocolError("ramka zaszyfrowana innym kluczem")
+        self.got += 1
+        return parse(data)
+
+
+class Link:
+    """Zaszyfrowane połączenie po stronie strażnika."""
+
+    def __init__(self, sock, channel):
+        self.sock, self.channel = sock, channel
+
+    def send(self, msg):
+        self.sock.sendall(self.channel.seal(msg))
+
+    def recv(self):
+        return self.channel.open(_read(self.sock, frame_len(_read(self.sock, 4))))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class Unknown(Exception):
+    """Nadzorca nie zna tego strażnika."""
 
 
 def load_config(etc):
-    """Ustawienia linii z jej katalogu: adres nadzorcy i certyfikaty."""
+    """Ustawienia linii z jej katalogu i osobno klucz instancji, potrzebny tylko pierwszemu strażnikowi."""
     with open(etc + "/agent.json") as f:
         cfg = json.load(f)
-    cfg.setdefault("ca", etc + "/supervisor.crt")
-    cfg.setdefault("cert", etc + "/agent.crt")
-    cfg.setdefault("key", etc + "/agent.key")
-    return cfg
+    with open(etc + "/supervisor.pub") as f:
+        cfg["supervisor"] = f.read().strip()
+    with open(etc + "/instance.key") as f:
+        key = bytes.fromhex(f.read().strip())
+    cfg["line"] = line_id(key)
+    return cfg, key
 
 
-def context(cfg):
-    """Ustawienia TLS. Ufamy wyłącznie przypiętemu certyfikatowi nadzorcy.
-
-    Strażnik buduje je raz, przy narodzinach linii, i potem dziedziczy: pliki certyfikatów
-    nie są czytane ponownie, więc ich podmiana na dysku niczego nie zmienia.
-    """
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.check_hostname = False
-    ctx.load_verify_locations(cfg["ca"])
-    ctx.load_cert_chain(cfg["cert"], cfg["key"])
-    return ctx
+def line_id(instance_key):
+    """Jawna nazwa, po której nadzorca poznaje, o którą instancję chodzi."""
+    return derive(instance_key, b"line").hex()
 
 
-def connect(cfg, timeout=120, ctx=None):
-    ctx = ctx or context(cfg)
-    raw = socket.create_connection((cfg["host"], cfg["port"]), timeout=15)
-    raw.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    sock = ctx.wrap_socket(raw)
-    sock.settimeout(timeout)
-    return sock
+def connect(cfg, guard_id, secret, me, timeout=120):
+    """Połowa powitania po stronie strażnika. `guard_id` równe None to początek linii."""
+    sock = socket.create_connection((cfg["host"], cfg["port"]), timeout=15)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        priv, pub = keypair()
+        send(sock, {"t": "hello", "line": cfg["line"], "guard": guard_id, "e": pub})
+        msg = recv(sock)
+        if msg["t"] == "unknown":
+            raise Unknown()
+        e = msg.get("e")
+        dh = shared(priv, e) + shared(priv, cfg["supervisor"])
+        sock.settimeout(timeout)
+        link = Link(sock, Channel(session(secret, pub, e, dh), guard_side=True))
+        link.send({"t": "me", **me})
+        return link
+    except BaseException:
+        sock.close()
+        raise
+
+
+def answer(hello, secret, key):
+    """Połowa powitania po stronie nadzorcy: jawna odpowiedź i kanał. `key` to jego stały klucz."""
+    priv, pub = keypair()
+    e = hello.get("e")
+    dh = shared(priv, e) + shared(key, e)
+    return {"t": "hello", "e": pub}, Channel(session(secret, e, pub, dh), guard_side=False)

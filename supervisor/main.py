@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Nadzorca: jeden proces i jeden port dla wszystkich instancji.
 
-    python3 supervisor/main.py pki              # certyfikat nadzorcy i każdej instancji
+    python3 supervisor/main.py keys             # klucz nadzorcy i klucz każdej instancji
     INSTANCJA=nazwa ./deploy.sh                 # linia strażników na instancję
     python3 supervisor/main.py serve            # nasłuch; instancja bez wzorca najpierw go zbiera
 
@@ -10,7 +10,7 @@ ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`, czyny proc
 w `deeds`.
 
 Instancja to katalog instancje/NAZWA z własnym config.json i state/ (wzorzec, dziennik
-zdarzeń, certyfikat strażników). W config.json nadzorcy są ustawienia wspólne: jego nazwa,
+zdarzeń, klucz instancji). W config.json nadzorcy są ustawienia wspólne: jego nazwa,
 adres i port oraz wszystko, co ma być takie samo dla każdej instancji. Ustawienie instancji
 ma pierwszeństwo. Wzory: config.example.json i instancje.example/.
 
@@ -29,7 +29,7 @@ a deploy-nadzorca.sh ich tam stawia.
 import asyncio
 import json
 import os
-import subprocess
+import secrets
 import sys
 from pathlib import Path
 
@@ -154,27 +154,29 @@ def load_config(home=None):
     return cfg
 
 
-def make_cert(pki, name, cn):
-    pki.mkdir(parents=True, exist_ok=True)
-    os.chmod(pki, 0o700)
-    key, crt = pki / (name + ".key"), pki / (name + ".crt")
-    if key.exists():
-        print("jest już:", key)
-        return
-    subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-         "-days", "3650", "-subj", "/CN=" + cn, "-keyout", str(key), "-out", str(crt)],
-        check=True, stderr=subprocess.DEVNULL,
-    )
-    os.chmod(key, 0o600)
-    print("utworzono:", key)
+def write_key(path, text):
+    """Zapisuje klucz, chyba że już jest: nowy klucz zrywa wszystko, co stało na starym."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    if path.exists():
+        print("jest już:", path)
+        return False
+    path.touch(mode=0o600)
+    path.write_text(text + "\n")
+    print("utworzono:", path)
+    return True
 
 
-def cmd_pki():
-    # Każdy certyfikat ma własną nazwę: po niej TLS szuka go wśród zaufanych.
-    make_cert(STATE / "pki", "supervisor", "guardian-supervisor")
+def cmd_keys():
+    sys.path.insert(0, str(ROOT / "agent"))
+    import common
+
+    priv, pub = common.keypair()
+    keys = STATE / "keys"
+    if write_key(keys / "supervisor.key", priv.private_bytes_raw().hex()):
+        (keys / "supervisor.pub").write_text(pub + "\n")
     for d in instances():
-        make_cert(d / "state" / "pki", "agent", "guardian-agent-" + d.name)
+        write_key(d / "state" / "keys" / "instance.key", secrets.token_hex(32))
 
 
 def cmd_serve():
@@ -192,8 +194,8 @@ def cmd_serve():
 
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd == "pki":
-        cmd_pki()
+    if cmd == "keys":
+        cmd_keys()
     elif cmd == "serve":
         cmd_serve()
     elif cmd == "cfg":  # dla deploy.sh: jedno ustawienie instancji

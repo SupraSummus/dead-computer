@@ -13,7 +13,7 @@ Znane luki: [ctf/README.md](ctf/README.md).
 ## Jak to działa
 
 - **Wzorzec u nadzorcy.** Za pierwszym razem nadzorca zbiera z instancji stan dysku i działającego systemu. Potem każda różnica jest zdarzeniem.
-- **Dzwoni instancja.** Jedno połączenie TLS z certyfikatami przypiętymi po obu stronach.
+- **Dzwoni instancja.** Jedno szyfrowane połączenie, bez TLS i certyfikatów. Po początku linii klucz połączenia wynika z klucza, który istnieje tylko w pamięci strażnika.
 - **Wąski słownik.** Strażnik wysyła hashe i metadane, nigdy treść plików. Polityka na instancji (`agent/policy.json`) ogranicza, gdzie wolno mu zajrzeć.
 - **Zapadka kluczy.** Klucz strażnika istnieje tylko w jego pamięci i zmienia się co rundę. Restart, podmiana albo cofnięcie systemu zrywają łańcuch.
 - **Linia strażników.** Z dysku powstaje tylko pierwszy strażnik, kolejni są kopiami żywych. Nowy początek linii jest alarmem.
@@ -36,7 +36,7 @@ Praca do zrobienia jest w [TODO.md](TODO.md).
 
 ## Uruchomienie
 
-Nadzorca potrzebuje Pythona 3 i `openssl`, a `deploy.sh` zakłada instancję z Debianem i GRUB-em.
+Nadzorca potrzebuje Pythona 3 z biblioteką `cryptography`, a `deploy.sh` zakłada instancję z Debianem i GRUB-em.
 Kroki, ustawienia i wymagania wobec instancji wypisuje:
 
 ```bash

@@ -3,7 +3,7 @@
     python3 -m unittest discover tests
 
 Sprawdza to, czego nie widać z czytania jednej strony protokołu: narodziny, dowód klucza,
-wznowienie połączenia i początek nowej linii. Wymaga Linuksa 5.6+ i programu openssl.
+wznowienie połączenia i początek nowej linii. Wymaga Linuksa 5.6+.
 """
 
 import asyncio
@@ -118,6 +118,31 @@ class Hidden(unittest.TestCase):
         self.assertEqual(judge(dict(seen(), live=False)), [])  # naprawdę zakończony, czeka tylko na rodzica
 
 
+class Hello(unittest.TestCase):
+    def test_instance_key_alone_does_not_make_a_supervisor(self):
+        """Kto zna klucz instancji, ale nie stały klucz nadzorcy, nie przeczyta pierwszej ramki strażnika."""
+        secret = b"k" * 32
+        real, pub = common.keypair()
+        fake, _ = common.keypair()
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+        cfg = {"host": "127.0.0.1", "port": server.getsockname()[1], "line": "", "supervisor": pub}
+
+        def first_frame(key):
+            guard = threading.Thread(target=lambda: common.connect(cfg, None, secret, {}).close())
+            guard.start()
+            self.addCleanup(guard.join)
+            conn = server.accept()[0]
+            self.addCleanup(conn.close)
+            reply, channel = common.answer(common.recv(conn), secret, key)
+            common.send(conn, reply)
+            return common.Link(conn, channel).recv()
+
+        self.assertEqual(first_frame(real)["t"], "me")
+        with self.assertRaises(common.ProtocolError):
+            first_frame(fake)
+
+
 class Line(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -125,7 +150,7 @@ class Line(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, cls.tmp)
         cls.tree, state, etc = cls.tmp / "tree", cls.tmp / "state", cls.tmp / "etc"
         home, other = cls.tmp / "instancje" / "proba", cls.tmp / "instancje" / "druga"
-        cls.etc_other = cls.tmp / "etc-druga"  # druga instancja: te same ustawienia, własny certyfikat
+        cls.etc_other = cls.tmp / "etc-druga"  # druga instancja: te same ustawienia, własny klucz
         for d in (cls.tree, state, etc, cls.etc_other, home, other):
             d.mkdir(parents=True)
         for i in range(5):
@@ -137,7 +162,7 @@ class Line(unittest.TestCase):
         for d in (home, other):
             (d / "config.json").write_text("{}")
         cls.enterClassContext(unittest.mock.patch.multiple(main, STATE=state, INSTANCES=home.parent))
-        main.cmd_pki()
+        main.cmd_keys()
         (etc / "policy.json").write_text('{"allow": ["/"]}')
 
         cls.audit = audit_before()
@@ -165,9 +190,9 @@ class Line(unittest.TestCase):
 
         threading.Thread(target=lambda: cls.loop.run_until_complete(serve()), daemon=True).start()
         ready.wait(5)
-        for d, pki in ((etc, home / "state" / "pki"), (cls.etc_other, other / "state" / "pki")):
+        for d, keys in ((etc, home / "state" / "keys"), (cls.etc_other, other / "state" / "keys")):
             # to, co deploy.sh kładzie w /etc/guardian
-            for src in (pki / "agent.key", pki / "agent.crt", state / "pki" / "supervisor.crt"):
+            for src in (keys / "instance.key", state / "keys" / "supervisor.pub"):
                 shutil.copy(src, d)
             (d / "agent.json").write_text(json.dumps({"host": "127.0.0.1", "port": cls.port}))
         cls.etc = etc
@@ -251,33 +276,30 @@ class Line(unittest.TestCase):
         observe._audit(observe.AUDIT_ADD_RULE, rule)
 
     def test_3_instances_do_not_mix(self):
-        """Ten sam port, inny certyfikat: połączenie trafia do swojej instancji i tylko do niej."""
+        """Ten sam port, inny klucz instancji: połączenie trafia do swojej instancji i tylko do niej."""
         victim = self.sup.born()[0]
-        sock = common.connect(common.load_config(str(self.etc_other)))
-        self.addCleanup(sock.close)
-        common.send(sock, {"t": "guard", "guard_id": victim.id})
-        self.assertEqual(common.recv(sock)["t"], "unknown")
+        cfg, key = common.load_config(str(self.etc_other))
+        with self.assertRaises(common.Unknown):
+            common.connect(cfg, victim.id, key, {})
         with open(self.other.state / "events.jsonl") as f:
             self.assertIn("nieznany-straznik", f.read())
         self.assertNotIn("nieznany-straznik", self.kinds())
 
-    def test_4_certificate_alone_does_not_take_a_stream(self):
-        """Kto ma certyfikat instancji, ale nie klucz strażnika, nie przejmie jego połączenia."""
+    def test_4_instance_key_alone_does_not_take_a_stream(self):
+        """Kto ma klucz instancji z dysku, ale nie klucz strażnika, nie przejmie jego połączenia."""
         victim = self.sup.born()[0]
-        sock = common.connect(common.load_config(str(self.etc)))
-        self.addCleanup(sock.close)
-        common.send(sock, {"t": "guard", "guard_id": victim.id})
-        self.assertEqual(common.recv(sock)["t"], "challenge")
-        common.send(sock, {"t": "proof", "mac": "00" * 32, "pid": victim.pid, "start": victim.start})
+        cfg, key = common.load_config(str(self.etc))
+        link = common.connect(cfg, victim.id, key, {"pid": victim.pid, "start": victim.start})
+        self.addCleanup(link.close)
         self.saw("falszywy-dowod")
         rounds = victim.rounds
         wait(lambda: victim.rounds > rounds + 2, "strażnik przestał raportować po próbie przejęcia")
 
     def test_5_guard_returns_after_lost_connection(self):
         victim = self.sup.born()[0]
-        old, rounds = victim.writer, victim.rounds
+        old, rounds = victim.stream, victim.rounds
         self.loop.call_soon_threadsafe(old.close)
-        wait(lambda: victim.writer not in (old, None) and victim.rounds > rounds + 2,
+        wait(lambda: victim.stream not in (old, None) and victim.rounds > rounds + 2,
                   "strażnik nie wrócił z dowodem klucza")
         self.assertIn(victim, self.sup.born())
 
