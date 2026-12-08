@@ -46,12 +46,9 @@ Wzorzec leży u nadzorcy. To jest ta część weryfikatora, która musi być na 
 
 ## Zaufanie w drugą stronę
 
-Agent ma sztywny słownik zadań. Umie liczyć hashe i zbierać metadane, nie umie wykonać
-dowolnej komendy ani odesłać treści pliku. O tym, które ścieżki w ogóle wolno mu
-oglądać, decyduje plik polityki na instancji, czyli jej właściciel.
-
-Agent ma być na tyle mały, żeby dało się go przeczytać w całości. Wtedy właściciel
-instancji wie, co z niej wychodzi, bez wiary w nadzorcę.
+Agent ma sztywny słownik zadań.
+Umie liczyć hashe i zbierać metadane, nie umie wykonać dowolnej komendy ani odesłać treści pliku.
+O tym, które ścieżki w ogóle wolno mu oglądać, decyduje plik polityki na instancji, czyli jej właściciel.
 
 ## Trzy poziomy zaufania do przyczółka
 
