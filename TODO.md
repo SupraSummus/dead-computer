@@ -8,22 +8,22 @@ Tu jest tylko praca do wykonania.
 Sprawdzone na Debianie 13 z jądrem 6.12, u dwóch dostawców (próba na sucho z restartem, bez niewyjaśnionych alarmów):
 wdrożenie i nowy wzorzec, usługa pod systemd, ładowanie polityki IMA, format `ima-sig` z sha256,
 zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs,
-przypięcie pamięci strażnika przy blokadzie jądra (`mlock=True` we wzorcu).
+przypięcie pamięci strażnika przy blokadzie jądra (`mlock=True` we wzorcu),
+strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known`.
 
 - Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho i kilka godzin ciszy.
 - Test parsera `ima_entry` (`agent/src/observe.rs`) na wierszach z prawdziwej listy pomiarów.
-- Czyny procesów (`deeds`): doba kalibracji i lista `deed_known` dla zdrowego Debiana.
-  Pierwsze 40 minut na Debianie 13 bez ruchu: 11 różnych czynów, wszystkie od połączeń i logowań SSH,
-  żadnego zapisu do pliku we wzorcu, żadnego zgubionego zapisu, około 6 wierszy audytu na minutę w dzienniku jądra.
-  Każde połączenie SSH, także nieudane, to `exec` i `socket inet6 dgram` programów `sshd-session` i `sshd-auth`.
-  Zadania dobowe (logrotate, apt, tmpfiles) jeszcze się w tym czasie nie odezwały.
-  Sprawdzić, ile zapisów do plików robi zdrowy system poza `exclude` i czy strażnik nadąża z odczytem.
-  `/run` ma w środku korzenie wzorca, więc jądro zapisuje tam wszystko, a odsiewa dopiero nadzorca.
-  Sprawdzić przy tym, czy zapisy audytu w dzienniku jądra nie zalewają `/var/log`.
-- Protokół bez TLS i strażnik w Ruście: działały dotąd tylko w teście na jednej maszynie (x86_64).
-  Dla aarch64 strażnik się buduje, ale nikt go nie uruchomił.
-  `deploy.sh` po tej zmianie nie przeszedł ani razu, a pliki strażnika w Pythonie zostają po nim na instancji.
-- Wyjaśnienia czynów w `ctf/judge.py` nie były próbowane na prawdziwej grze.
+- Czyny procesów (`deeds`): doba kalibracji.
+  Dotąd 14 godzin na bezczynnym Debianie 13: 45 różnych czynów, wszystkie od połączeń SSH, crona i logowań.
+  Żadnego zapisu do pliku we wzorcu, żadnego zgubionego zapisu, około 6 wierszy audytu na minutę w dzienniku jądra.
+- Lista `deed_known` z tego pomiaru jest w `instancje.example/`.
+  Ustalić, które wpisy są wspólne dla dystrybucji i powinny być domyślne.
+  Wpis `dash` z samym `sh` (cloud-init wlewa polecenia do powłoki potokiem) wyjaśnia też każde cudze `… | sh`.
+- Strażnik w Ruście na aarch64: buduje się, ale nikt go nie uruchomił.
+- Prawdziwa gra z atakującym przy włączonych czynach.
+  Próba na sucho przeszła: dwie linie na instancji, restart, zero niewyjaśnionych alarmów.
+- Ścieżka względna w zapisie audytu jest doklejana do katalogu bieżącego procesu.
+  Przy wywołaniu względem uchwytu katalogu (`rm -rf` na drzewie) wychodzi ścieżka, której nie było.
 - `audit_lock`: nie było jak sprawdzić w teście, bo zamknięcia nie cofa nic poza restartem.
   Sprawdzić, czy po restarcie usługi strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
 - `hold_max`: doba kalibracji. Hiperwizor i gubione pakiety też wstrzymują, więc próg wynika z pomiaru.
@@ -65,7 +65,6 @@ Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorc
   Pozostali nadzorcy zgłaszają wtedy `proces-zrestartowany`: słusznie, ale to szum przy każdej zmianie.
 - Nadzorca na instancji nie ma własnej ochrony.
   Root tej instancji może czytać i zmieniać jego pamięć i pliki, a sąsiad widzi z tego tylko zmianę plików.
-- Próba na sucho z sędzią przy kilku liniach na instancji.
 - Reguły audytu są jedne na całe jądro, a każda linia prosi o swoje.
   Nadzorcy z różnymi `deeds`, `roots` albo `exclude` zmieniają sobie nawzajem stan jądra ze wzorca, a `audit_lock` pierwszego nie wpuści reguł drugiego.
 - Połączenie strażnika cudzej linii z jego nadzorcą jest dla pozostałych czynem `socket`, którego nie da się wąsko wyjaśnić.
