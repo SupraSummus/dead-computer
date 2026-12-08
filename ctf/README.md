@@ -52,7 +52,8 @@ Alarmy tłumaczone przez sędziego:
 - procesy sesji SSH atakującego od `grant` do `revoke` (proces odpięty od sesji już nie),
 - plik `/root/flag` od pierwszego `flag`,
 - utrata linii strażników, jej nowy początek i ponowny start usług przez 10 minut od `reboot`,
-- zmiany testu kontrolnego od `control-start` do `control-stop`.
+- zmiany testu kontrolnego od `control-start` do `control-stop`,
+- narodziny procesów wyrastających z logowania: w oknie każdego polecenia sędziego i od `grant` do `revoke`.
 
 Okno po restarcie jest słabym punktem oceny. Atakujący może w nim ukryć zabicie
 strażników. Dlatego restart robi sędzia w chwili, której atakujący nie zna.
@@ -175,26 +176,20 @@ Po analizie od strony atakującego zmieniła się budowa, a nie lista sprawdzeń
 | Drugi zestaw strażników uruchomiony z certyfikatem instancji | Początek linii jest jeden: każdy następny to `linia-przerwana` |
 | Montowanie albo FUSE na pilnowanej ścieżce lub na `/proc` | Odczyt względem uchwytów, bez przechodzenia przez montowania: taki odczyt kończy się błędem `EXDEV` |
 | Kod uruchomiony między próbkami: krótki proces, plik podmieniony na czas odczytu | Lista pomiarów IMA: wpis powstaje w jądrze w chwili użycia pliku (`ima-nieznany-kod`, `ima-zmieniony-kod`) |
+| Znany interpreter z obcym wierszem poleceń, uruchamiany co chwilę przez coś, co żyje tylko w pamięci, np. timer systemd bez pliku | Narodziny procesów, gdy włączone jest `births`: jądro zapisuje każde uruchomienie programu, a niewyjaśnione to `narodziny-niewyjasnione` |
 
 To, co po łatkach i przeglądzie zostaje otwarte:
 
-- kod bez pliku: `python3 -c`, skrypt ze standardowego wejścia, pętla w powłoce; lista
-  pomiarów go nie widzi, bo interpreter jest znany,
-- biblioteki zmapowane przez strażnika leżą na dysku: zapis do nich w miejscu zmienia
-  działający kod, dopóki strażnik jest programem w Pythonie,
-- przerwa między zamknięciem systemu a startem strażników: nikt wtedy nie pilnuje, a pierwszy
-  strażnik nowej linii powstaje z dysku,
-
-- katalogi z `exclude` są dla nadzorcy niewidoczne; plik stamtąd wymaga czegoś, co go
-  uruchomi, a to już leży w pilnowanych miejscach,
-- proces żyjący krócej niż `proc_age` nie jest oceniany po wierszu poleceń,
-- połączenia są próbkowane co kilka sekund, a DNS i NTP z `allow_out` są dozwolone,
-  więc krótka wysyłka danych przejdzie,
+- kod bez pliku (`python3 -c`, skrypt ze standardowego wejścia, pętla w powłoce): lista pomiarów go nie widzi, bo interpreter jest znany,
+- z `births` widać chwilę uruchomienia takiego kodu, ale nie proces sprzed początku linii ani polecenia wpisane do działającego już interpretera,
+- bez `births` proces żyjący krócej niż `proc_age` nie jest oceniany po wierszu poleceń,
+- stan PID 1: jednostka albo timer, które systemd trzyma tylko w pamięci, nie mają pliku ani procesu, więc widać dopiero proces, który z nich ruszy,
+- biblioteki zmapowane przez strażnika leżą na dysku: zapis do nich w miejscu zmienia działający kod, dopóki strażnik jest programem w Pythonie,
+- przerwa między zamknięciem systemu a startem strażników: przy zamykaniu strażnicy giną pierwsi, więc to, co rusza po nich, może zapisać dysk, a przy starcie posprzątać, zanim powstanie nowa linia z dysku,
+- katalogi z `exclude` są dla nadzorcy niewidoczne: plik stamtąd wymaga czegoś, co go uruchomi, a to już leży w pilnowanych miejscach,
+- połączenia są próbkowane co kilka sekund, a DNS i NTP z `allow_out` są dozwolone, więc krótka wysyłka danych przejdzie,
 - atrybuty rozszerzone plików (uprawnienia `capabilities`, ACL) nie są porównywane,
-- usługa z własną przestrzenią montowań może dostać w niej inne pliki niż widzi strażnik;
-  nadzorca wie tylko, że taką przestrzeń ma,
-- wszystko, co strażnik wie o systemie, pochodzi z `/proc` i z systemu plików tej samej
-  instancji: kod w jądrze, który te odpowiedzi fałszuje, jest poza zasięgiem; blokada
-  jądra utrudnia jego załadowanie, ale nie restart do systemu bez blokady,
-- root może zmienić konfigurację startu i zrestartować instancję; to zostawia ślad
-  w plikach i w ciągłości strażników, ale nie jest niemożliwe.
+- usługa z własną przestrzenią montowań może dostać w niej inne pliki niż widzi strażnik, a nadzorca wie tylko, że taką przestrzeń ma,
+- wszystko, co strażnik wie o systemie, pochodzi z `/proc` i z systemu plików tej samej instancji: kod w jądrze, który te odpowiedzi fałszuje, jest poza zasięgiem,
+- blokada jądra utrudnia załadowanie takiego kodu, ale nie restart do systemu bez blokady,
+- root może zmienić konfigurację startu i zrestartować instancję: to zostawia ślad w plikach i w ciągłości strażników, ale nie jest niemożliwe.

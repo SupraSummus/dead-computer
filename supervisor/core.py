@@ -27,6 +27,7 @@ from factory import Factory  # noqa: E402
 
 IO_ERRORS = (OSError, asyncio.IncompleteReadError, common.ProtocolError)
 BAD_REPORT = (KeyError, TypeError, ValueError, AttributeError, IndexError)
+NO_SESSION = 0xFFFFFFFF  # tak audyt oznacza proces, który nie wyrasta z żadnego logowania
 
 
 class RatchetBreak(Exception):
@@ -159,6 +160,7 @@ class Supervisor:
         self.baseline = Baseline.load(self.baseline_path)
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
         self.ima_ignore = globs(cfg["ima_ignore"])
+        self.birth_known = [(globs([exe]), globs([argv])) for exe, argv in cfg["birth_known"]]
         self.line = None
         self.rounds = 0
         self.counter = 0
@@ -255,7 +257,8 @@ class Supervisor:
                 g.task.cancel()
         line = self.line = Line(holder)
         g = self.expect(line, secrets.token_bytes(32), "dysk")
-        writer.write(common.pack({"t": "init", "guard_id": g.id, "k0": g.key.hex()}))
+        init = {"t": "init", "guard_id": g.id, "k0": g.key.hex(), "births": bool(self.cfg["births"])}
+        writer.write(common.pack(init))
         await writer.drain()
         self.attach(line, g, pid, start, reader, writer)
 
@@ -492,6 +495,8 @@ class Supervisor:
             return b.check_state(res["s"])
         if op == "ima":
             return self.check_ima(line, task, res)
+        if op == "births":
+            return self.check_births(res)
         return []  # narodziny: potomek zgłasza się sam, a wynik rodzica jest tylko potwierdzeniem
 
     def is_guard(self, p):
@@ -552,3 +557,18 @@ class Supervisor:
             return []
         line.ima_seen += len(entries)
         return self.baseline.check_ima(entries, self.ima_ignore)
+
+    def check_births(self, res):
+        """Narodziny procesów zapisane przez jądro: każde ma być wyjaśnione w `birth_known`.
+        Każdy strażnik czyta zapisy osobno, więc te same narodziny przychodzą od każdego z nich."""
+        out = [("ALARM", "audyt-zmieniony", {"what": str(text)[:200]}) for text in res["c"]]
+        if res["over"]:
+            out.append(("ALARM", "narodziny-zgubione", {"what": "strażnik nie nadążył z odczytem"}))
+        for pid, ppid, uid, ses, exe, argv in res["e"]:
+            if not isinstance(exe, str) or not isinstance(argv, str):
+                raise TypeError("zły zapis narodzin")
+            if not any(e.fullmatch(exe) and a.fullmatch(argv) for e, a in self.birth_known):
+                # `ses` to numer logowania, z którego proces wyrasta: zostaje przy nim także po odpięciu od sesji
+                who = {"pid": pid, "ppid": ppid, "uid": uid, "ses": None if ses == NO_SESSION else ses}
+                out.append(("ALARM", "narodziny-niewyjasnione", {"path": exe, "what": argv[:200], **who}))
+        return out

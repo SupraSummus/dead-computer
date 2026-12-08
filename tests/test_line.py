@@ -25,9 +25,57 @@ sys.path[:0] = [str(ROOT / "supervisor"), str(ROOT / "agent")]
 
 import common  # noqa: E402
 import main  # noqa: E402
+import observe  # noqa: E402
 from core import Front, Supervisor  # noqa: E402
 
 GUARDS = 3
+AUDIT_DEL_RULE = 1012  # strażnik reguł nie usuwa, więc sam tej liczby nie zna
+
+
+def audit_before():
+    """Stan audytu sprzed testu albo None, gdy zapisu narodzin nie da się tu sprawdzić."""
+    try:
+        return observe._audit_status() if os.geteuid() == 0 and observe._audit_rules() else None
+    except OSError:
+        return None
+
+
+def audit_restore(status, rules):
+    """Cofa to, co strażnik ustawił w jądrze tej maszyny."""
+    for rule in rules:
+        observe._audit(AUDIT_DEL_RULE, rule)
+    for field in (observe.AUDIT_BACKLOG_WAIT, observe.AUDIT_BACKLOG_LIMIT, observe.AUDIT_ENABLED):
+        observe._audit_set(field, status[field[1]])
+
+
+class Records(unittest.TestCase):
+    """Zapisy audytu z prawdziwego jądra (6.18): co z nich składa strażnik."""
+
+    CALL = (
+        "arch=c000003e syscall=%d success=%s exit=0 a0=7fdce0580490 a1=7fdce045d1d0 a2=3f10cb90 a3=ffffffff items=2 "
+        "ppid=568 pid=570 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) "
+        'ses=7 comm="sh" exe="/usr/bin/dash" key=(null)'
+    )
+    HEXED = "6563686F202761206227"  # napis ze spacją jądro podaje szesnastkowo
+
+    def feed(self, *records):
+        self.pending = {}
+        return [observe._birth(self.pending, kind, "audit(1796688266.538:%d): %s" % (n, text)) for n, kind, text in records]
+
+    def test_birth_is_whole_at_its_end_mark(self):
+        got = self.feed(
+            (3, 1300, self.CALL % (59, "yes")), (4, 1300, self.CALL % (59, "yes")),  # dwoje narodzin naraz
+            (3, 1309, 'argc=3 a0="/bin/sh" a1="-c" a2=' + self.HEXED), (3, 1307, 'cwd="/"'), (3, 1320, ""),
+            (4, 1309, 'argc=2 a0="x" a1_len=4 a1[0]=6162 a1[1]=6364'), (4, 1309, "a1[2]=6566"), (4, 1320, ""),
+        )
+        self.assertEqual(got[4], [570, 568, 0, 7, "/usr/bin/dash", "/bin/sh -c echo 'a b'"])
+        self.assertEqual(got[7][5], "x abcd")
+        self.assertEqual([g for g in got if g], [got[4], got[7]])
+        self.assertFalse(self.pending)
+
+    def test_other_calls_are_not_births(self):
+        got = self.feed((5, 1300, self.CALL % (59, "no")), (5, 1320, ""), (6, 1300, self.CALL % (44, "yes")), (6, 1320, ""))
+        self.assertEqual(got, [None] * 4)
 
 
 class Line(unittest.TestCase):
@@ -52,9 +100,14 @@ class Line(unittest.TestCase):
         main.cmd_pki()
         (etc / "policy.json").write_text('{"allow": ["/"]}')
 
+        cls.audit = audit_before()
+        if cls.audit:
+            have = observe._audit(observe.AUDIT_LIST_RULES, dump=True)
+            cls.addClassCleanup(audit_restore, cls.audit, [r for r in observe._audit_rules() if r not in have])
         cfg = dict(main.DEFAULTS, listen_host="127.0.0.1", listen_port=0, agent_ips=["127.0.0.1"],
                    public_host="127.0.0.1", agent_dir=str(ROOT / "agent"), roots=[str(cls.tree)], exclude=[],
-                   guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5)
+                   guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5,
+                   births=bool(cls.audit), birth_known=[["/**", "** znane-narodziny"]])
         cls.sup = Supervisor(cfg, home / "state", "proba")
         cls.other = Supervisor(cfg, other / "state", "druga")
         front = Front(cfg, state, [cls.sup, cls.other])
@@ -105,9 +158,12 @@ class Line(unittest.TestCase):
                 raise AssertionError(why)
             time.sleep(0.05)
 
-    def kinds(self):
+    def events(self):
         with open(self.sup.state / "events.jsonl") as f:
-            return [json.loads(line)["kind"] for line in f]
+            return [json.loads(line) for line in f]
+
+    def kinds(self):
+        return [e["kind"] for e in self.events()]
 
     def saw(self, kind):
         self.wait(lambda: kind in self.kinds(), "brak zdarzenia " + kind)
@@ -121,6 +177,27 @@ class Line(unittest.TestCase):
     def test_2_changed_file_is_seen(self):
         (self.tree / "f1").write_text("zmiana\n")
         self.saw("zmieniona-tresc")
+
+    def test_2_every_birth_is_seen(self):
+        """Proces, który żyje ułamek sekundy, i tak jest zapisany: z programem i wierszem poleceń."""
+        if not self.audit:
+            self.skipTest("zapis narodzin wymaga roota i jądra z audytem")
+        subprocess.run(["/bin/sh", "-c", "exit 0 # obce narodziny"])
+        subprocess.run(["/bin/sh", "-c", "exit 0 # znane-narodziny"])
+        births = lambda: [e["what"] for e in self.events() if e["kind"] == "narodziny-niewyjasnione"]
+        self.wait(lambda: "/bin/sh -c exit 0 # obce narodziny" in births(), "narodziny nie zostały zapisane")
+        self.assertNotIn("/bin/sh -c exit 0 # znane-narodziny", births())
+        self.assertFalse({"narodziny-zgubione", "audyt-zmieniony", "nowy-stan-jadra"} & set(self.kinds()))
+
+    def test_2_silenced_births_are_an_alarm(self):
+        """Wyłączenie zapisu zostawia ślad w samym zapisie, a jego brak widać w stanie jądra."""
+        if not self.audit:
+            self.skipTest("zapis narodzin wymaga roota i jądra z audytem")
+        rule = observe._audit_rules()[0]
+        observe._audit(AUDIT_DEL_RULE, rule)
+        self.saw("audyt-zmieniony")
+        self.saw("nowy-stan-jadra")
+        observe._audit(observe.AUDIT_ADD_RULE, rule)
 
     def test_3_instances_do_not_mix(self):
         """Ten sam port, inny certyfikat: połączenie trafia do swojej instancji i tylko do niej."""

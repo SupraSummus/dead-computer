@@ -6,7 +6,8 @@
     python3 supervisor/main.py serve            # nasłuch; instancja bez wzorca najpierw go zbiera
 
 Wymagania wobec instancji: Linux 5.6 lub nowszy (openat2) i Python 3. Reszta jest
-ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`.
+ustawieniem: drogi odczytu w `views`, lista pomiarów jądra w `ima`, narodziny procesów
+w `births`.
 
 Instancja to katalog instancje/NAZWA z własnym config.json i state/ (wzorzec, dziennik
 zdarzeń, certyfikat strażników). W config.json w repo są ustawienia wspólne: adres i port
@@ -88,6 +89,15 @@ DEFAULTS = {
     "ima": False,
     # wzorce ścieżek z listy pomiarów, których nadzorca nie ocenia
     "ima_ignore": [],
+    # Narodziny procesów: jądro zapisuje każde uruchomienie programu z wierszem poleceń,
+    # a nadzorca wymaga, żeby każde było wyjaśnione. Włączone oznacza, że jądro instancji
+    # ma audyt: bez niego linia strażników nie powstanie. Ustawienia audytu należą do
+    # stanu jądra we wzorcu, więc po zmianie tego ustawienia zbierz nowy wzorzec.
+    "births": False,
+    # Wyjaśnione narodziny: [wzorzec pliku wykonywalnego, wzorzec wiersza poleceń],
+    # np. ["/usr/lib/openssh/sshd-session", "**"]. Wpis ma być tak wąski, jak się da:
+    # interpreter z dowolnym wierszem poleceń wyjaśnia wszystko.
+    "birth_known": [],
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
     "guards": 2,
     "round_interval": [2, 6],
