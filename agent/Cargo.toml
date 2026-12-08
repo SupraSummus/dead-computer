@@ -1,0 +1,16 @@
+[package]
+name = "guard"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+x25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+zeroize = { version = "1", default-features = false }
+
+[profile.release]
+panic = "abort"
+strip = true

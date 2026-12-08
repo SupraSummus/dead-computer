@@ -15,7 +15,7 @@ SSH=(ssh -i "$(own ssh_key)" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(own 
 D=/opt/nadzorca
 
 tar -cf - \
-  supervisor/*.py supervisor/nadzorca.service agent/common.py \
+  supervisor/*.py supervisor/nadzorca.service \
   -C "$NADZORCA" config.json state/keys $(cd "$NADZORCA" && ls instancje/*/config.json instancje/*/state/keys/instance.key) |
   "${SSH[@]}" "$TARGET" "
     set -e

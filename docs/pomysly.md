@@ -16,7 +16,7 @@ czyli przyczółek nadzorcy. W kodzie agentem jest linia strażników: osobnego 
 
 Instancja sama dzwoni do nadzorcy, jednym szyfrowanym połączeniem TCP.
 Było to TLS z certyfikatami przypiętymi po obu stronach.
-Dziś jest własna wymiana kluczy, opisana w `agent/common.py`: strażnik ma być małym programem bez biblioteki TLS.
+Dziś jest własna wymiana kluczy, opisana w `supervisor/common.py`: strażnik jest małym programem bez biblioteki TLS.
 Rozważany był tunel WireGuard, ale daje on całą sieć IP
 między maszynami, a niezaufana strona powinna dostać jeden port i jeden protokół.
 

@@ -18,8 +18,13 @@ DIR=$(cfg agent_dir)
 ETC=$(cfg agent_etc)
 SSH=(ssh -i "$(cfg ssh_key)" -o IdentitiesOnly=yes -o UserKnownHostsFile="$(cfg ssh_known_hosts)")
 
+# Strażnik jest jednym statycznym programem, zbudowanym tutaj dla architektury instancji.
+RUST_TARGET="$("${SSH[@]}" "$TARGET" uname -m)-unknown-linux-musl"
+(cd agent && cargo build --quiet --release --target "$RUST_TARGET")
+
 tar -cf - \
-  -C "$PWD/agent" common.py observe.py guard.py policy.json ima-policy guardian@.service \
+  -C "$PWD/agent" policy.json ima-policy guardian@.service \
+  -C "$PWD/agent/target/$RUST_TARGET/release" guard \
   -C "$NADZORCA/instancje/$INSTANCJA/state/keys" instance.key \
   -C "$NADZORCA/state/keys" supervisor.pub |
   "${SSH[@]}" "$TARGET" "
@@ -45,12 +50,9 @@ tar -cf - \
     grep -q '\[confidentiality\]' /sys/kernel/security/lockdown ||
       echo confidentiality | sudo tee /sys/kernel/security/lockdown >/dev/null
 
-    # Szyfr połączenia strażnika. Potrzebne, dopóki strażnik jest programem w Pythonie.
-    python3 -c 'import cryptography' 2>/dev/null || sudo apt-get install -y -q python3-cryptography >/dev/null
-
     sudo install -d -m 755 $DIR
     sudo install -d -m 700 $ETC
-    sudo install -m 644 \$T/common.py \$T/observe.py \$T/guard.py $DIR/
+    sudo install -m 755 \$T/guard $DIR/
     sudo install -m 600 \$T/instance.key \$T/supervisor.pub \$T/policy.json \$T/ima-policy $ETC/
     echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin $ETC/agent.json
     sudo install -m 644 \$T/guardian@.service /etc/systemd/system/

@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,32 +23,126 @@ import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT / "supervisor"), str(ROOT / "agent")]
+sys.path.insert(0, str(ROOT / "supervisor"))
 
 import common  # noqa: E402
 import main  # noqa: E402
-import observe  # noqa: E402
 from baseline import Baseline  # noqa: E402
 from core import Front, Supervisor  # noqa: E402
 
 GUARDS = 3
-AUDIT_DEL_RULE = 1012  # strażnik reguł nie usuwa, więc sam tej liczby nie zna
+TARGET = os.uname().machine + "-unknown-linux-musl"  # ten sam statyczny program, który idzie na instancję
+GUARD = ROOT / "agent" / "target" / TARGET / "release" / "guard"
+DEEDS = ["exec", "mount", "swap", "module", "bpf", "ptrace", "boot", "fanotify", "setns", "socket", "prctl_mm", "write"]
+
+
+def cargo(*args):
+    return subprocess.run(["cargo", *args, "--quiet", "--release", "--target", TARGET], cwd=ROOT / "agent", capture_output=True, text=True)
+
+
+def setUpModule():
+    built = cargo("build")
+    assert built.returncode == 0, built.stderr
+
+
+def task(**what):
+    """Jedno zadanie wykonane przez strażnika, bez linii."""
+    done = subprocess.run([GUARD, "/", json.dumps(what)], capture_output=True, check=True)
+    return json.loads(done.stdout)
+
+
+def start(etc):
+    """To, co na instancji robi systemd: uruchamia linię w osobnej grupie procesów."""
+    return subprocess.Popen([GUARD, etc], start_new_session=True)
+
+
+def stop(service):
+    try:
+        os.killpg(service.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    service.wait()
+
+
+def read_frame(sock):
+    def read(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("połączenie zamknięte")
+            buf += chunk
+        return buf
+
+    return read(common.frame_len(read(4)))
+
+
+def connect(etc, guard_id, me):
+    """Ktoś, kto ma pliki linii z dysku, łączy się jako strażnik `guard_id`.
+    Zwraca gniazdo albo None, gdy nadzorca takiego strażnika nie zna."""
+    cfg = json.loads((etc / "agent.json").read_text())
+    key = bytes.fromhex((etc / "instance.key").read_text())
+    sock = socket.create_connection((cfg["host"], cfg["port"]), timeout=15)
+    priv, pub = common.keypair()
+    sock.sendall(common.pack({"t": "hello", "line": common.line_id(key), "guard": guard_id, "e": pub}))
+    reply = common.parse(read_frame(sock))
+    if reply["t"] == "unknown":
+        sock.close()
+        return None
+    dh = common.shared(priv, reply["e"]) + common.shared(priv, (etc / "supervisor.pub").read_text())
+    sock.sendall(common.Channel(common.session(key, pub, reply["e"], dh), guard_side=True).seal({"t": "me", **me}))
+    return sock
+
+
+# --- audyt jądra: tyle, ile test potrzebuje, żeby po sobie posprzątać ----------------------
+
+AUDIT_GET, AUDIT_SET, AUDIT_ADD_RULE, AUDIT_DEL_RULE, AUDIT_LIST_RULES = 1000, 1001, 1011, 1012, 1013
+AUDIT_FIELDS = ((1, 1), (16, 5), (32, 9))  # włączenie, długość kolejki, czekanie: [bit, miejsce w stanie]
+
+
+def audit(kind, payload=b"", dump=False):
+    """Jedna rozmowa z audytem: treści odpowiedzi."""
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 9) as s:
+        s.settimeout(5)
+        flags = 1 | (4 if payload else 0) | (0x300 if dump else 0)
+        s.send(struct.pack("=IHHII", 16 + len(payload), kind, flags, 1, 0) + payload)
+        out = []
+        while True:
+            data = s.recv(65536)
+            while len(data) >= 16:
+                n, t = struct.unpack_from("=IH", data)
+                body, data = data[16:n], data[(n + 3) & ~3:]
+                if t == 2 and struct.unpack_from("=i", body)[0]:
+                    raise OSError(-struct.unpack_from("=i", body)[0], "audyt odmówił")
+                if t not in (2, 3):
+                    out.append(body)
+                if t in (2, 3) or not (payload or dump):
+                    return out
+
+
+def audit_rules():
+    return audit(AUDIT_LIST_RULES, dump=True)
 
 
 def audit_before():
-    """Stan audytu sprzed testu albo None, gdy zapisów jądra nie da się tu sprawdzić."""
+    """Stan i reguły audytu sprzed testu albo None, gdy zapisów jądra nie da się tu sprawdzić."""
+    if os.geteuid() != 0 or os.uname().machine not in ("x86_64", "aarch64"):
+        return None
     try:
-        return observe._audit_status() if os.geteuid() == 0 and observe.AUDIT_ARCH.get(os.uname().machine) else None
+        return struct.unpack_from("=11I", audit(AUDIT_GET)[0].ljust(44, b"\0")), audit_rules()
     except OSError:
         return None
 
 
 def audit_restore(status, rules):
     """Cofa to, co strażnik ustawił w jądrze tej maszyny."""
-    for rule in rules:
-        observe._audit(AUDIT_DEL_RULE, rule)
-    for field in (observe.AUDIT_BACKLOG_WAIT, observe.AUDIT_BACKLOG_LIMIT, observe.AUDIT_ENABLED):
-        observe._audit_set(field, status[field[1]])
+    for rule in audit_rules():
+        if rule not in rules:
+            audit(AUDIT_DEL_RULE, rule)
+    for bit, at in AUDIT_FIELDS:
+        fields = [0] * 11
+        fields[0], fields[at] = bit, status[at]
+        audit(AUDIT_SET, struct.pack("=11I", *fields))
 
 
 def wait(cond, why, timeout=20):
@@ -58,45 +153,11 @@ def wait(cond, why, timeout=20):
         time.sleep(0.05)
 
 
-class Records(unittest.TestCase):
-    """Zapisy audytu z prawdziwego jądra (6.18): co z nich składa strażnik."""
-
-    CALL = (
-        "arch=c000003e syscall=%d success=%s exit=0 a0=7fdce0580490 a1=7fdce045d1d0 a2=3f10cb90 a3=ffffffff items=2 "
-        "ppid=568 pid=570 auid=1000 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) "
-        'ses=7 comm="sh" exe="/usr/bin/dash" key=(null)'
-    )
-    HEXED = "6563686F202761206227"  # napis ze spacją jądro podaje szesnastkowo
-    PATH = "item=%d name=%s inode=131 dev=fe:01 mode=0100644 ouid=0 ogid=0 rdev=00:00 nametype=%s cap_fp=0"
-
-    def feed(self, *records):
-        self.pending = {}
-        return [observe._record(self.pending, kind, "audit(1796688266.538:%d): %s" % (n, text)) for n, kind, text in records]
-
-    def test_birth_is_whole_at_its_end_mark(self):
-        got = self.feed(
-            (3, 1300, self.CALL % (59, "yes")), (4, 1300, self.CALL % (59, "yes")),  # dwoje narodzin naraz
-            (3, 1309, 'argc=3 a0="/bin/sh" a1="-c" a2=' + self.HEXED), (3, 1307, 'cwd="/"'), (3, 1320, ""),
-            (4, 1309, 'argc=2 a0="x" a1_len=4 a1[0]=6162 a1[1]=6364'), (4, 1309, "a1[2]=6566"), (4, 1320, ""),
-        )
-        self.assertEqual(got[4], [["exec", 570, 568, 0, 7, "/usr/bin/dash", "/bin/sh -c echo 'a b'"]])
-        self.assertEqual(got[7][0][6], "x abcd")
-        self.assertEqual([g for g in got if g], [got[4], got[7]])
-        self.assertFalse(self.pending)
-
-    def test_other_calls_are_not_events(self):
-        """Nieudane wywołanie i wywołanie bez nazwy w słowniku i bez ścieżek: to nie są zdarzenia."""
-        got = self.feed((5, 1300, self.CALL % (59, "no")), (5, 1320, ""), (6, 1300, self.CALL % (44, "yes")), (6, 1320, ""))
-        self.assertEqual(got, [[]] * 4)
-
-    def test_write_is_one_event_per_path(self):
-        """Zmiana nazwy dotyka dwóch plików. Katalog nadrzędny nie jest zapisanym plikiem."""
-        got = self.feed(
-            (7, 1300, self.CALL % (82, "yes")), (7, 1307, 'cwd="/etc"'), (7, 1302, self.PATH % (0, '"/etc"', "PARENT")),
-            (7, 1302, self.PATH % (1, '"nowy"', "DELETE")), (7, 1302, self.PATH % (2, '"/etc/../etc/passwd"', "CREATE")),
-            (7, 1320, ""),
-        )
-        self.assertEqual([e[0::6] for e in got[5]], [["write", "/etc/nowy"], ["write", "/etc/passwd"]])
+class Guard(unittest.TestCase):
+    def test_guard_passes_its_own_tests(self):
+        """Składanie czynów z zapisów jądra i JSON strażnika są sprawdzane w jego kodzie."""
+        done = cargo("test")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
 class Hidden(unittest.TestCase):
@@ -110,7 +171,7 @@ class Hidden(unittest.TestCase):
         self.addCleanup(child.kill)
         self.addCleanup(child.stdout.close)
         child.stdout.readline()
-        seen = lambda: next(p for p in observe.procs()[0] if p["pid"] == child.pid)
+        seen = lambda: next(p for p in task(op="procs")["p"] if p["pid"] == child.pid)
         wait(lambda: seen()["state"] == "Z", "wątek główny nie skończył pracy")
         judge = lambda p: [kind for _, kind, _ in Baseline().check_procs([dict(p, age=1000)], {}, 180, lambda p: False)]
         self.assertNotIn("exe", seen())
@@ -126,17 +187,19 @@ class Hello(unittest.TestCase):
         fake, _ = common.keypair()
         server = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(server.close)
-        cfg = {"host": "127.0.0.1", "port": server.getsockname()[1], "line": "", "supervisor": pub}
+        etc = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, etc)
+        (etc / "agent.json").write_text(json.dumps({"host": "127.0.0.1", "port": server.getsockname()[1]}))
+        (etc / "instance.key").write_text(secret.hex())
+        (etc / "supervisor.pub").write_text(pub)
 
         def first_frame(key):
-            guard = threading.Thread(target=lambda: common.connect(cfg, None, secret, {}).close())
-            guard.start()
-            self.addCleanup(guard.join)
+            self.addCleanup(stop, start(etc))
             conn = server.accept()[0]
             self.addCleanup(conn.close)
-            reply, channel = common.answer(common.recv(conn), secret, key)
-            common.send(conn, reply)
-            return common.Link(conn, channel).recv()
+            reply, channel = common.answer(common.parse(read_frame(conn)), secret, key)
+            conn.sendall(common.pack(reply))
+            return channel.open(read_frame(conn))
 
         self.assertEqual(first_frame(real)["t"], "me")
         with self.assertRaises(common.ProtocolError):
@@ -166,16 +229,14 @@ class Line(unittest.TestCase):
         (etc / "policy.json").write_text('{"allow": ["/"]}')
 
         cls.audit = audit_before()
+        if cls.audit:
+            cls.addClassCleanup(audit_restore, *cls.audit)
         cfg = dict(main.DEFAULTS, listen_host="127.0.0.1", listen_port=0, agent_ips=["127.0.0.1"],
-                   public_host="127.0.0.1", agent_dir=str(ROOT / "agent"), agent_etc=str(etc), roots=[str(cls.tree)], exclude=[],
+                   public_host="127.0.0.1", agent_dir=str(GUARD.parent), agent_etc=str(etc), roots=[str(cls.tree)], exclude=[],
                    guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5, hold_max=1,
-                   deeds=list(observe.CALLS) if cls.audit else [],
+                   deeds=DEEDS if cls.audit else [],
                    deed_known=[["exec", "/**", "** znany-czyn"], ["write", "/**", "**/znany-czyn"]])
         cls.sup = Supervisor(cfg, home / "state", "proba")
-        if cls.audit:
-            have = observe._audit(observe.AUDIT_LIST_RULES, dump=True)
-            rules = [r for r in observe._audit_rules(cls.sup.audit_spec()) if r not in have]
-            cls.addClassCleanup(audit_restore, cls.audit, rules)
         cls.other = Supervisor(cfg, other / "state", "druga")
         front = Front(cfg, state, [cls.sup, cls.other])
         cls.loop = asyncio.new_event_loop()
@@ -203,18 +264,12 @@ class Line(unittest.TestCase):
 
     @classmethod
     def start_service(cls, etc):
-        """To, co na instancji robi systemd: uruchamia linię w osobnej grupie procesów."""
-        argv = [sys.executable, "-I", "-B", str(ROOT / "agent" / "guard.py"), str(etc)]
-        cls.services.append(subprocess.Popen(argv, start_new_session=True))
+        cls.services.append(start(etc))
 
     @classmethod
     def stop_services(cls):
-        for p in cls.services:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.wait()
+        for service in cls.services:
+            stop(service)
 
     def events(self):
         with open(self.sup.state / "events.jsonl") as f:
@@ -269,18 +324,16 @@ class Line(unittest.TestCase):
         """Wyłączenie zapisu zostawia ślad w samym zapisie, a jego brak widać w stanie jądra."""
         if not self.audit:
             self.skipTest("zapis czynów wymaga roota i jądra z audytem")
-        rule = observe._audit_rules(self.sup.audit_spec())[0]
-        observe._audit(AUDIT_DEL_RULE, rule)
+        rule = next(r for r in audit_rules() if r not in self.audit[1])  # jedna z reguł strażnika
+        audit(AUDIT_DEL_RULE, rule)
         self.saw("audyt-zmieniony")
         self.saw("nowy-stan-jadra")
-        observe._audit(observe.AUDIT_ADD_RULE, rule)
+        audit(AUDIT_ADD_RULE, rule)
 
     def test_3_instances_do_not_mix(self):
         """Ten sam port, inny klucz instancji: połączenie trafia do swojej instancji i tylko do niej."""
         victim = self.sup.born()[0]
-        cfg, key = common.load_config(str(self.etc_other))
-        with self.assertRaises(common.Unknown):
-            common.connect(cfg, victim.id, key, {})
+        self.assertIsNone(connect(self.etc_other, victim.id, {}))
         with open(self.other.state / "events.jsonl") as f:
             self.assertIn("nieznany-straznik", f.read())
         self.assertNotIn("nieznany-straznik", self.kinds())
@@ -288,9 +341,7 @@ class Line(unittest.TestCase):
     def test_4_instance_key_alone_does_not_take_a_stream(self):
         """Kto ma klucz instancji z dysku, ale nie klucz strażnika, nie przejmie jego połączenia."""
         victim = self.sup.born()[0]
-        cfg, key = common.load_config(str(self.etc))
-        link = common.connect(cfg, victim.id, key, {"pid": victim.pid, "start": victim.start})
-        self.addCleanup(link.close)
+        self.addCleanup(connect(self.etc, victim.id, {"pid": victim.pid, "start": victim.start}).close)
         self.saw("falszywy-dowod")
         rounds = victim.rounds
         wait(lambda: victim.rounds > rounds + 2, "strażnik przestał raportować po próbie przejęcia")

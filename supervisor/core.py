@@ -18,12 +18,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "agent"))
-
-import common  # noqa: E402
-from baseline import Baseline, globs  # noqa: E402
-from factory import Factory  # noqa: E402
+import common
+from baseline import Baseline, globs
+from factory import Factory
 
 IO_ERRORS = (OSError, asyncio.IncompleteReadError, common.ProtocolError)
 BAD_REPORT = (KeyError, TypeError, ValueError, AttributeError, IndexError)
@@ -526,7 +523,7 @@ class Supervisor:
     def is_guard(self, p):
         """Proces z kodem strażnika tego nadzorcy. Czy należy do linii, wie tylko nadzorca.
         Strażnik innego nadzorcy jest zwykłym procesem i ocenia go wzorzec."""
-        return p.get("argv", "").endswith(" %s/guard.py %s" % (self.cfg["agent_dir"], self.cfg["agent_etc"]))
+        return p.get("argv") == "%s/guard %s" % (self.cfg["agent_dir"], self.cfg["agent_etc"])
 
     def check_line(self, line, procs, asked):
         """Linia i procesy z kodem strażnika mają być tym samym zbiorem.
