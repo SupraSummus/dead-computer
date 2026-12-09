@@ -3,7 +3,8 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::RawFd;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -158,10 +159,30 @@ impl Fd {
     }
 }
 
+static END: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_end(_: libc::c_int) {
+    END.store(true, Relaxed);
+}
+
+/// Od tej chwili SIGTERM nie zabija strażnika od razu: przy najbliższym czekaniu strażnik
+/// kończy pracę sam (`crate::end`). Potomkowie to dziedziczą.
+pub fn catch_end() {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = on_end as extern "C" fn(libc::c_int) as usize;
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+    }
+}
+
 /// Czeka na deskryptor najdłużej do `deadline`. Zegar strażnika przerywa wywołania co
-/// ćwierć sekundy, więc czas liczymy sami.
+/// ćwierć sekundy, więc czas liczymy sami. To jedyne miejsce, w którym strażnik czeka,
+/// więc tu dowiaduje się, że system go kończy.
 pub fn wait(fd: RawFd, events: libc::c_short, deadline: Instant) -> Res<()> {
     loop {
+        if END.swap(false, Relaxed) {
+            crate::end();
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(Fail::Os(libc::ETIMEDOUT));
@@ -173,4 +194,16 @@ pub fn wait(fd: RawFd, events: libc::c_short, deadline: Instant) -> Res<()> {
             _ => {}
         }
     }
+}
+
+pub fn sleep(time: Duration) {
+    let _ = wait(-1, 0, Instant::now() + time);
+}
+
+/// Zamek na pliku albo katalogu, trzymany do końca procesu i przez jego potomków.
+/// `flags` równe LOCK_NB: None, gdy ktoś inny już go trzyma.
+pub fn lock(path: &str, flags: libc::c_int) -> Option<RawFd> {
+    let path = cstr(path.as_bytes()).ok()?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    (fd >= 0 && retry(|| unsafe { libc::flock(fd, libc::LOCK_EX | flags) as isize }).is_ok()).then_some(fd)
 }

@@ -1,21 +1,27 @@
 //! Strażnik: jeden proces, jedno połączenie do nadzorcy, jedna zapadka.
 //!
-//! Klucz zapadki istnieje tylko w pamięci tego procesu. Restart, podmiana albo cofnięcie
-//! systemu gubią klucz, a nadzorca widzi to jako pękniętą zapadkę.
+//! Klucz zapadki istnieje tylko w pamięci tego procesu. Podmiana albo cofnięcie systemu
+//! gubią klucz, a nadzorca widzi to jako pękniętą zapadkę.
 //!
 //! Strażnik rodzi się ze strażnika. Tylko pierwszy w linii powstaje z pliku na dysku
 //! i dostaje klucz od nadzorcy na słowo klucza instancji. Każdy następny jest kopią żywego
 //! (fork, bez exec): dziedziczy kod w przypiętej pamięci i uchwyty do systemów plików,
 //! a klucz ma wyliczony z klucza rodzica. Niczego nie czyta przy tym z dysku, więc podmiana
 //! pliku strażnika nie daje wpływu na nowe pokolenie.
-//!
-//! Proces uruchomiony przez system sam nie jest strażnikiem. Rodzi pierwszego i czeka, aż
-//! linia wygaśnie: wtedy kończy pracę, system uruchamia go ponownie i zaczyna się nowa linia.
+//! Przez restart instancji linia przechodzi testamentem (`will.rs`): dziedzic też ma klucz
+//! od rodzica, tyle że rodzic zapisał go na dysk, gdy nikt inny już nie żył.
 //!
 //!     guard KATALOG
 //!
 //! KATALOG to ustawienia linii: adres jej nadzorcy i klucze. Instancja może mieć kilka
 //! linii, po jednej na nadzorcę. Każda jest osobnym zestawem procesów z własnym kluczem.
+//! Proces uruchomiony tym poleceniem sam nie jest strażnikiem. Trzyma zamek linii, rodzi
+//! pierwszego strażnika i czeka, aż linia wygaśnie: wtedy zaczyna nową. Polecenie wydane
+//! drugi raz przy żywej linii nie robi nic.
+//!
+//!     guard KATALOG end
+//!
+//! Mówi linii, że system się kończy, i czeka, aż strażnicy zapiszą testament.
 //!
 //!     guard KATALOG ZADANIE
 //!
@@ -25,10 +31,13 @@ mod audit;
 mod json;
 mod observe;
 mod sys;
+mod will;
 mod wire;
 
+use std::os::unix::fs::MetadataExt;
 use std::process::exit;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroize;
@@ -37,6 +46,7 @@ use json::J;
 use wire::{Config, Error, Key, Link};
 
 const RECONNECT_LIMIT: Duration = Duration::from_secs(600);
+const RESTART: Duration = Duration::from_secs(5);
 const TICK_US: i64 = 250_000;
 
 // --- zegar ----------------------------------------------------------------------------
@@ -89,23 +99,100 @@ fn clock_take() -> i64 {
 
 // --- linia ----------------------------------------------------------------------------
 
-fn me(root: Option<i64>) -> J {
-    let (pid, start) = observe::identity().unwrap_or_else(|_| exit(2));
-    match root {
-        Some(root) => obj![("t", "me"), ("pid", pid), ("start", start), ("root", root)],
-        None => obj![("t", "me"), ("pid", pid), ("start", start)],
+static ETC: OnceLock<String> = OnceLock::new();
+static HOLDER: OnceLock<i64> = OnceLock::new(); // proces, który trzyma linię; nie jest strażnikiem
+
+/// Strażnik: wszystko, co ma w pamięci między rundami. Testament to ten sam zapis na dysku.
+struct Guard {
+    id: String,
+    /// Sekret każdego połączenia tego strażnika, z jego pierwszego klucza.
+    auth: Key,
+    key: Key,
+    seq: i64,
+    /// Ostatni raport: nadzorca może o niego poprosić jeszcze raz.
+    last: Option<J>,
+}
+
+impl Guard {
+    fn born(id: String, key: Key) -> Guard {
+        Guard {
+            id,
+            auth: wire::derive(&key, b"auth"),
+            key,
+            seq: 0,
+            last: None,
+        }
+    }
+
+    /// Raport z rundy pod podpisem zapadki i jej obrót.
+    /// `took` to czas samej pracy: reszta czasu rundy u nadzorcy to droga przez sieć.
+    fn report(&mut self, round: &J, results: Vec<J>, took: Duration) -> &J {
+        self.seq = round.get("seq").int().unwrap_or(self.seq + 1);
+        let body = obj![
+            ("seq", self.seq),
+            ("nonce", round.get("nonce").clone()),
+            ("results", results),
+            ("gap", clock_take()),
+            ("took", took.as_millis() as i64)
+        ]
+        .dump();
+        let report = obj![("t", "report"), ("mac", wire::mac(&self.key, body.as_bytes())), ("body", body.as_str())];
+        wire::advance(&mut self.key, body.as_bytes());
+        self.last.insert(report)
+    }
+
+    fn dump(&self) -> J {
+        obj![
+            ("id", self.id.as_str()),
+            ("auth", wire::hex(&self.auth)),
+            ("key", wire::hex(&self.key)),
+            ("seq", self.seq),
+            ("last", self.last.clone().unwrap_or(J::Null))
+        ]
+    }
+
+    fn load(will: &J) -> Option<Guard> {
+        let key = |name: &str| -> Option<Key> { wire::unhex(will.get(name).bytes()?)?.try_into().ok() };
+        Some(Guard {
+            id: will.get("id").str()?.to_string(),
+            auth: key("auth")?,
+            key: key("key")?,
+            seq: will.get("seq").int()?,
+            last: Some(will.get("last").clone()),
+        })
     }
 }
 
+/// Zapowiedziany dziedzic i to, co strażnik ma dla niego zrobić na końcu.
+struct Will {
+    heir: Guard,
+    round: J,
+    audit: J,
+}
+
+static mut WILL: Option<Will> = None;
+
+/// Strażnik ma jeden wątek, więc nikt inny tej zmiennej nie dotyka.
+fn will() -> &'static mut Option<Will> {
+    unsafe { &mut *std::ptr::addr_of_mut!(WILL) }
+}
+
+/// Kim jest ten proces. W obrazie startowym `/proc` pojawia się chwilę po narodzinach
+/// strażnika: do tego czasu nie ma odpowiedzi, a połączenie trzeba ponowić.
+fn me() -> Option<J> {
+    let (pid, start) = observe::identity().ok()?;
+    Some(obj![("t", "me"), ("pid", pid), ("start", start), ("root", *HOLDER.get().unwrap_or(&0))])
+}
+
 /// Nowe połączenie strażnika, który już ma klucz: nowo narodzonego i wracającego po zerwaniu.
-fn connect(cfg: &Config, guard_id: &str, auth: &Key) -> Link {
+fn connect(cfg: &Config, guard: &Guard) -> Link {
     let (start, mut delay) = (Instant::now(), 1);
     while start.elapsed() < RECONNECT_LIMIT {
-        match wire::connect(cfg, Some(guard_id), auth, me(None)) {
-            Ok(link) => return link,
-            Err(Error::Unknown) => exit(5),
-            Err(_) => {
-                std::thread::sleep(Duration::from_secs(delay));
+        match me().map(|me| wire::connect(cfg, Some(&guard.id), &guard.auth, me)) {
+            Some(Ok(link)) => return link,
+            Some(Err(Error::Unknown)) => exit(5),
+            _ => {
+                sys::sleep(Duration::from_secs(delay));
                 delay = (delay * 2).min(15);
             }
         }
@@ -113,155 +200,218 @@ fn connect(cfg: &Config, guard_id: &str, auth: &Key) -> Link {
     exit(3)
 }
 
-/// Narodziny widziane z obu stron: rodzic ma wynik zadania, potomek swoją tożsamość i klucz.
-enum Fork {
-    Parent(J),
-    Child(String, Key),
-}
-
-fn fork(task: &J, key: &Key) -> Fork {
+/// Tożsamość i klucz potomka z zadania nadzorcy. Klucz wynika z klucza rodzica w tej rundzie.
+fn child(task: &J, key: &Key) -> Option<Guard> {
     let id = task.get("id").str().filter(|id| {
         let digits = id.strip_prefix('g').unwrap_or("");
         (1..=9).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit())
-    });
+    })?;
     let lower_hex = |s: &&[u8]| s.len() == 32 && !s.iter().any(u8::is_ascii_uppercase);
-    let salt = task.get("salt").bytes().filter(lower_hex).and_then(wire::unhex);
-    let (Some(id), Some(salt)) = (id, salt) else {
+    let salt = task.get("salt").bytes().filter(lower_hex).and_then(wire::unhex)?;
+    Some(Guard::born(id.to_string(), wire::derive(key, &[b"child", &salt[..]].concat())))
+}
+
+/// Narodziny widziane z obu stron: rodzic ma wynik zadania, potomek siebie.
+enum Fork {
+    Parent(J),
+    Child(Guard),
+}
+
+fn fork(task: &J, key: &Key) -> Fork {
+    let Some(mut born) = child(task, key) else {
         return Fork::Parent(obj![("err", "arg")]);
     };
-    let mut child_key = wire::derive(key, &[b"child", &salt[..]].concat());
     match unsafe { libc::fork() } {
         -1 => Fork::Parent(sys::Fail::last().report()),
         0 => {
             observe::lock_memory();
             audit::born();
-            Fork::Child(id.to_string(), child_key)
+            *will() = None; // dziedzic należy do rodzica
+            Fork::Child(born)
         }
         pid => {
-            child_key.zeroize();
+            born.key.zeroize();
+            born.auth.zeroize();
             Fork::Parent(obj![("pid", pid as i64)])
         }
     }
+}
+
+/// Zapowiedź dziedzica: strażnik zapamiętuje go razem z rundą na koniec. Nowa zastępuje starą.
+fn heir(task: &J, key: &Key) -> J {
+    let Some(heir) = child(task, key) else {
+        return obj![("err", "arg")];
+    };
+    *will() = Some(Will {
+        heir,
+        round: task.get("round").clone(),
+        audit: task.get("audit").clone(),
+    });
+    obj![("heir", true)]
+}
+
+/// Koniec strażnika na życzenie systemu. Kto ma dziedzica, wykonuje jego rundę i zapisuje
+/// testament. Robi to każdy strażnik linii, a na dysku zostaje ten, który był pierwszy.
+pub fn end() -> ! {
+    if let (Some(mut will), Some(etc)) = (will().take(), ETC.get()) {
+        let began = Instant::now();
+        let results = will.round.get("tasks").list().unwrap_or(&[]).iter().map(observe::run).collect();
+        will.heir.report(&will.round, results, began.elapsed());
+        let _ = will::write(etc, &will.heir.dump().with("audit", will.audit));
+    }
+    exit(0)
 }
 
 fn reap(children: &mut Vec<libc::pid_t>) {
     children.retain(|pid| unsafe { libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG) } == 0);
 }
 
-/// Życie jednego strażnika: rundy aż do śmierci. Wraca tylko w nowo narodzonym potomku,
-/// z jego tożsamością i kluczem.
-fn serve(cfg: &Config, guard_id: &str, mut key: Key, mut link: Link) -> (String, Key) {
+/// Życie jednego strażnika: rundy aż do śmierci. Wraca tylko w nowo narodzonym potomku.
+fn serve(cfg: &Config, mut me: Guard, mut link: Link) -> Guard {
     clock_start();
-    let auth = wire::derive(&key, b"auth");
-    let (mut seq, mut last, mut children) = (0i64, None::<J>, Vec::new());
+    let mut children = Vec::new();
     loop {
-        let mut round = || -> Result<Option<(String, Key)>, Error> {
+        let mut round = || -> Result<Option<Guard>, Error> {
             let msg = link.recv()?;
             if msg.get("t").str() != Some("round") {
                 return Ok(None);
             }
             let n = msg.get("seq").int();
-            if let (true, Some(last)) = (n == Some(seq), &last) {
+            if let (true, Some(last)) = (n == Some(me.seq), &me.last) {
                 link.send(last)?; // nadzorca nie dostał poprzedniego raportu
                 return Ok(None);
             }
-            let (Some(n), Some(tasks)) = (n.filter(|n| *n == seq + 1), msg.get("tasks").list()) else {
+            let (Some(_), Some(tasks)) = (n.filter(|n| *n == me.seq + 1), msg.get("tasks").list()) else {
                 exit(4)
             };
             reap(&mut children);
+            observe::ready();
             let began = Instant::now();
             let mut results = Vec::new();
             for task in tasks {
-                if task.get("op").str() != Some("fork") {
-                    results.push(observe::run(task));
-                    continue;
-                }
-                match fork(task, &key) {
-                    Fork::Child(id, key) => return Ok(Some((id, key))),
-                    Fork::Parent(result) => {
-                        children.extend(result.get("pid").int().map(|pid| pid as libc::pid_t));
-                        results.push(result);
-                    }
-                }
+                results.push(match task.get("op").str() {
+                    Some("fork") => match fork(task, &me.key) {
+                        Fork::Child(born) => return Ok(Some(born)),
+                        Fork::Parent(result) => {
+                            children.extend(result.get("pid").int().map(|pid| pid as libc::pid_t));
+                            result
+                        }
+                    },
+                    Some("heir") => heir(task, &me.key),
+                    _ => observe::run(task),
+                });
             }
-            // `took` to czas samej pracy: reszta czasu rundy u nadzorcy to droga przez sieć.
-            let took = began.elapsed().as_millis() as i64;
-            let body = obj![
-                ("seq", n),
-                ("nonce", msg.get("nonce").clone()),
-                ("results", results),
-                ("gap", clock_take()),
-                ("took", took)
-            ]
-            .dump();
-            let report = obj![("t", "report"), ("mac", wire::mac(&key, body.as_bytes())), ("body", body.as_str())];
-            wire::advance(&mut key, body.as_bytes());
-            seq = n;
-            link.send(last.insert(report))?;
+            link.send(me.report(&msg, results, began.elapsed()))?;
             Ok(None)
         };
         match round() {
             Ok(None) => {}
             Ok(Some(born)) => {
-                key.zeroize(); // połączenie i klucz rodzica zostają rodzicowi
+                me.key.zeroize(); // połączenie i klucz rodzica zostają rodzicowi
+                me.auth.zeroize();
                 return born;
             }
-            Err(_) => link = connect(cfg, guard_id, &auth),
+            Err(_) => link = connect(cfg, &me),
+        }
+    }
+}
+
+/// Zapisy jądra, o które prosi nadzorca. Bez nich linia, która ma ich pilnować, nie powstaje.
+fn watch(spec: &J) {
+    if spec != &J::Null {
+        if let Err(e) = audit::on(spec) {
+            eprintln!("strażnik: zapis czynów nie daje się włączyć: {:?}", e);
+            exit(1);
         }
     }
 }
 
 /// Początek linii: jedyny raz, gdy klucz przychodzi od nadzorcy, a nie od rodzica.
-fn genesis(cfg: &Config, root: i64) -> Option<(String, Key, Link)> {
-    let mut link = wire::connect(cfg, None, &cfg.instance_key, me(Some(root))).ok()?;
+fn genesis(cfg: &Config) -> Option<(Guard, Link)> {
+    let mut link = wire::connect(cfg, None, &cfg.instance_key, me()?).ok()?;
     let init = link.recv().ok()?;
     if init.get("t").str() != Some("init") {
         return None;
     }
     let key: Key = wire::unhex(init.get("k0").bytes()?)?.try_into().ok()?;
-    if init.get("audit") != &J::Null {
-        // bez zapisów jądra linia, która ma ich pilnować, nie powstaje
-        if let Err(e) = audit::on(init.get("audit")) {
-            eprintln!("strażnik: zapis czynów nie daje się włączyć: {:?}", e);
-            exit(1);
+    watch(init.get("audit"));
+    Some((Guard::born(init.get("guard_id").str()?.to_string(), key), link))
+}
+
+/// Dziedzic: strażnik z testamentu. Zapisy jądra włącza od razu, na długo przed siecią,
+/// więc to, co system uruchomi przy starcie, czeka w jego gnieździe na pierwszą rundę.
+fn inherit(cfg: &Config, etc: &str) -> Option<(Guard, Link)> {
+    let will = will::take(etc)?;
+    let heir = Guard::load(&will)?;
+    watch(will.get("audit"));
+    let link = connect(cfg, &heir);
+    Some((heir, link))
+}
+
+/// `guard KATALOG end`: SIGTERM dla każdego procesu z tego samego pliku co ten, potem
+/// czekanie na zamek linii. Zamek puszcza, gdy ostatni z nich skończy.
+fn finish(etc: &str) -> ! {
+    let file = |pid: &str| std::fs::metadata(format!("/proc/{}/exe", pid)).map(|m| (m.dev(), m.ino())).ok();
+    let (own, me) = (file("self"), std::process::id().to_string());
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().filter(|pid| *pid != me && own.is_some() && file(pid) == own);
+        if let Some(pid) = pid.and_then(|pid| pid.parse().ok()) {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
         }
     }
-    Some((init.get("guard_id").str()?.to_string(), key, link))
+    sys::lock(etc, 0);
+    exit(0)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[2] == "end" {
+        finish(&args[1]);
+    }
     if args.len() == 3 {
         // jedno zadanie, bez linii
-        observe::init().unwrap();
         observe::load_policy(&args[1]);
+        observe::ready();
         println!("{}", observe::run(&json::parse(args[2].as_bytes()).unwrap_or(J::Null)).dump());
         return;
     }
     if args.len() != 2 {
-        eprintln!("użycie: guard KATALOG [ZADANIE]");
+        eprintln!("użycie: guard KATALOG [end | ZADANIE]");
         exit(64);
     }
-    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) }; // osieroceni strażnicy zostają pod tym procesem
-    let root = std::process::id() as i64;
-    if unsafe { libc::fork() } != 0 {
-        while unsafe { libc::wait(std::ptr::null_mut()) } > 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
-        exit(1); // linia wygasła
+    let etc = ETC.get_or_init(|| args[1].clone());
+    if !args[0].starts_with('@') {
+        // Na końcu zamykania systemd zabija wszystko poza procesami o nazwie od `@`.
+        // Strażnik ma wtedy jeszcze pracę, więc uruchamia się drugi raz pod taką nazwą.
+        let argv = [sys::cstr(args[0].as_bytes()), sys::cstr(format!("@{}", args[0]).as_bytes()), sys::cstr(etc.as_bytes())];
+        if let [Ok(path), Ok(name), Ok(etc)] = &argv {
+            unsafe { libc::execv(path.as_ptr(), [name.as_ptr(), etc.as_ptr(), std::ptr::null()].as_ptr()) };
+        }
     }
+    if sys::lock(etc, libc::LOCK_NB).is_none() {
+        return; // ta linia już żyje
+    }
+    unsafe {
+        libc::setsid(); // nie należy do sesji, z której ją uruchomiono
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); // osieroceni strażnicy zostają pod tym procesem
+    }
+    let _ = HOLDER.set(std::process::id() as i64);
+    while unsafe { libc::fork() } != 0 {
+        while unsafe { libc::wait(std::ptr::null_mut()) } > 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {}
+        std::thread::sleep(RESTART); // linia wygasła: następna powstaje z tego procesu, nie z dysku
+    }
+    sys::catch_end();
     unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) }; // bez zrzutów pamięci; potomkowie to dziedziczą
     observe::lock_memory(); // zanim przyjdzie klucz
-    if let Err(e) = observe::init() {
-        eprintln!("strażnik: nie ma jak pilnować: {:?}", e);
-        exit(1);
-    }
-    observe::load_policy(&args[1]);
-    let Some(cfg) = Config::load(&args[1]) else {
-        eprintln!("strażnik: ustawienia linii w {} są nieczytelne", args[1]);
+    observe::load_policy(etc);
+    let Some(cfg) = Config::load(etc) else {
+        eprintln!("strażnik: ustawienia linii w {} są nieczytelne", etc);
         exit(1);
     };
-    let (mut guard_id, mut key, mut link) = genesis(&cfg, root).unwrap_or_else(|| exit(2));
+    let (mut guard, mut link) = inherit(&cfg, etc).or_else(|| genesis(&cfg)).unwrap_or_else(|| exit(2));
     loop {
-        (guard_id, key) = serve(&cfg, &guard_id, key, link);
-        link = connect(&cfg, &guard_id, &wire::derive(&key, b"auth"));
+        guard = serve(&cfg, guard, link);
+        link = connect(&cfg, &guard);
     }
 }

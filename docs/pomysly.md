@@ -125,6 +125,10 @@ ciągłości.
 
 ## Co daje API dostawcy
 
+Ta część leży poza rdzeniem projektu.
+API odpowiada na pytanie o stan instancji bez jej udziału, a projekt pyta, ile da się upilnować od środka.
+Zostaje jako narzędzie do testów i do gry: pozwala sprawdzić z zewnątrz to, co twierdzi nadzorca.
+
 API chmury to dostęp do instancji z poziomu hypervisora, czyli drugi poziom zaufania
 bez fizycznej maszyny.
 
@@ -212,22 +216,40 @@ Kto ją obejdzie, ten okłamie świadka u źródła, i od środka tego nie wida�
 
 ### Przekazanie klucza przez restart
 
-Trzeci warunek jest dziś niespełniony i to jest najsłabsze miejsce całości.
+Bez tego trzeci warunek nie jest spełniony.
 Przy zamykaniu strażnicy giną pierwsi, a to, co rusza po nich, zapisuje dysk bez świadka.
 Nowa linia rodzi się z tego dysku, a nadzorca widzi tylko `linia-przerwana`, tak samo jak po zwykłym restarcie.
 
 Pomysł: strażnik umiera ostatni i rodzi się pierwszy, a klucz przechodzi przez dysk w chwili, gdy nikt inny nie żyje.
+Zbudowane jest to jako testament: opis jest w `agent/src/will.rs`, a strona nadzorcy w `announce_heir` w `supervisor/core.py`.
 
-- Na końcu zamykania strażnik sprawdza, że poza nim i PID 1 nie ma żadnego procesu, a jądro, obraz startowy i kod startowy zgadzają się ze wzorcem.
-  Dopiero wtedy zapisuje następny klucz zapadki na dysk.
-- Pierwszy strażnik rusza z obrazu startowego, zanim cokolwiek z dysku się wykona.
-  Czyta klucz, kasuje go i łączy się nim z nadzorcą, więc linia trwa dalej.
-- Restart bez przekazania nadal zrywa linię.
-  Taki alarm nie ma już niewinnego wyjaśnienia poza awarią.
+Trzy rzeczy okazały się prostsze, niż wyglądały.
 
-Granice: sprawdzenie „jestem sam” wykonuje jądro, więc pomysł stoi na blokadzie jak reszta.
-Klucz leży na dysku, gdy maszyna jest wyłączona, a awaria zasilania zawsze zrywa linię.
-Kolejność pracy jest w [TODO.md](../TODO.md#plan-strażnik-w-ruście-i-ciągłość-przez-restart).
+- **Dziedzic jest potomkiem.** Nadzorca zapowiada go tak samo jak strażnika z rozwidlenia, a klucz też wynika z klucza rodzica.
+  Różnica jest jedna: potomek rodzi się od razu, a dziedzic po restarcie.
+- **Strażnik niczego nie sprawdza.** Nie zna wzorca, więc nie ocenia, czy jest sam i czy pliki startowe są dobre.
+  Wykonuje zwykłą rundę, którą nadzorca przysłał mu z góry, i zostawia raport.
+  Raport jest podpisany kluczem dziedzica, a na dysk idzie klucz już po obrocie zapadki, więc kto przeczyta testament, nie podmieni raportu na czysty.
+- **Restart jest zerwaniem połączenia.** Dziedzic oddaje raport tą samą drogą, którą strażnik powtarza raport po zerwanym połączeniu, a nadzorca ocenia go jak każdy inny.
+
+W ostatniej rundzie są procesy, czyny z zamykania i pliki, od których zależy start: jądro, obraz startowy, program rozruchowy i sam strażnik.
+Skrypt w obrazie startowym uruchamia strażnika z dysku, zanim ruszy z niego cokolwiek innego.
+Wszystko, co wykonało się wcześniej, jest więc w plikach z tej rundy.
+Od narodzin dziedzic czyta zapisy jądra, więc to, co system uruchamia przy starcie, trafia do nadzorcy jako czyny, zanim jeszcze jest sieć.
+
+Dziedzic czeka u nadzorcy tak długo, jak trwa linia, więc długość restartu nie ma znaczenia.
+Cisza w czasie restartu jest dla nadzorcy zwykłą ciszą: `cisza` po `round_timeout`, a po `give_up` także `straznik-utracony`.
+Wyjaśnia ją dopiero `linia-po-restarcie`.
+Restart bez testamentu nadal zrywa linię.
+Taki alarm nie ma już niewinnego wyjaśnienia poza awarią.
+
+Granice.
+To, czy strażnik był sam, mówi jądro, więc całość stoi na blokadzie jak reszta.
+Klucz leży na dysku, gdy maszyna jest wyłączona: kto ma wtedy dostęp do dysku, ten ma linię.
+Root może kazać strażnikowi skończyć w każdej chwili i przeczytać testament przy żywym systemie.
+Ma wtedy klucz dziedzica, ale raport jest już podpisany i pokazuje wszystko, co wtedy żyło: `restart-ze-swiadkiem`.
+Kod startowy poza systemem plików (MBR, partycja BIOS boot) nie jest w ostatniej rundzie, bo nie ma go we wzorcu.
+Własnych czynów PID 1 jądro nie zapisuje, bo powstał on przed dziedzicem.
 
 ## Co z tego jest zbudowane
 
@@ -242,13 +264,14 @@ Kolejność pracy jest w [TODO.md](../TODO.md#plan-strażnik-w-ruście-i-ciągł
 | Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |
 | Lista pomiarów jądra (IMA) | Jest, jako sama obserwacja: jądro zapisuje hash każdego pliku, który staje się kodem, a nadzorca porównuje wpisy ze wzorcem. Włączane w konfiguracji nadzorcy. Nie sprawdzone na prawdziwej instancji. |
 | Czyny procesów | Jest, jako sama obserwacja: audyt jądra zapisuje wywołania, którymi proces zmienia system, każdy strażnik czyta zapisy z własnego gniazda, a nadzorca wymaga wyjaśnienia każdego w `deed_known`. Narodziny procesu (`execve` z wierszem poleceń) to jeden z czynów, obok zapisu do pliku, gniazda, montowania, modułu i sięgania do cudzego procesu. Zdarzenie zamiast próbki, tak jak przy liście pomiarów, a próbki zostają jako drugie spojrzenie. Sprawdzone tylko w teście na jednej maszynie. |
+| Ciągłość przez restart instancji | Jest: testament. Strażnik umiera ostatni i zostawia dziedzicowi klucz razem z raportem z ostatniej rundy, a dziedzic rodzi się w obrazie startowym i od razu czyta zapisy jądra. Sprawdzone w maszynie wirtualnej (Ubuntu 24.04), nie na prawdziwej instancji. |
 | Świadek bez przerw w obserwacji | Częściowo. Strażnik mierzy własny zegar i podaje najdłuższą przerwę pod podpisem zapadki, a nadzorca odejmuje czas pracy strażnika od czasu rundy. Wstrzymanie krótsze niż `hold_max` jest nadal ciche. |
 | Mniejszy root | Odrzucone bez próby. Okrojenie uprawnień PID 1 (`CapabilityBoundingSet`) zabiera je też samemu systemd, a ten potrzebuje ich przy starcie, choćby do montowania. Zapadki jądra (`modules_disabled`, `kexec_load_disabled`) blokują to, co czyny już pokazują, więc niczego nie wykrywają. |
 | Wzajemne pilnowanie strażników | Jest, bez osobnego mechanizmu: strażnik jest procesem jak każdy inny, a nadzorca porównuje listę procesów od jednego strażnika z tym, co wie o linii. |
 | Odcięcie roota od pamięci strażników | Częściowo: lockdown i Yama włączane przy wdrożeniu, a strażnik przypina swoją pamięć, więc klucz nie trafi do pliku wymiany. Klucz nadal leży w pamięci zwykłego procesu, nie w jądrze. |
 | Wymuszanie w jądrze (IMA z podpisami, verity) | Brak. |
-| Pomiar z zewnątrz | Częściowo: porównanie dysku ze wzorcem w trybie ratunkowym. Snapshotów i obrazu bazowego przez API jeszcze nie używamy. |
-| Zaufany początek przez API | Brak. Agent jest wgrywany po SSH na działający system. |
+| Pomiar z zewnątrz | Poza rdzeniem, do testów i gry. Częściowo: porównanie dysku ze wzorcem w trybie ratunkowym. Snapshotów i obrazu bazowego przez API jeszcze nie używamy. |
+| Zaufany początek przez API | Poza rdzeniem. Linia jest wgrywana po SSH na działający system. |
 | Odporność na samoistne zmiany | Obejście: automatyczne aktualizacje są wyłączone, a po zmianie zbiera się nowy wzorzec. |
 
 Ostatni wiersz jest wart zapamiętania. W praktyce problem autoimmunologiczny został

@@ -105,7 +105,8 @@ DEFAULTS = {
     # agent/src/audit.rs i "write". Niepusta oznacza, że jądro instancji ma audyt: bez niego linia
     # strażników nie powstanie. Ustawienia audytu należą do stanu jądra we wzorcu, więc
     # po zmianie tej listy zbierz nowy wzorzec. Reguły włącza pierwszy strażnik linii:
-    # zmiana tej listy, `roots` albo `exclude` dociera do jądra z nową linią (`deploy.sh`).
+    # zmiana tej listy, `roots` albo `exclude` dociera do jądra z nową linią (`deploy.sh`)
+    # albo po restarcie instancji.
     "deeds": [],
     # Wyjaśnione czyny: [nazwa, wzorzec pliku wykonywalnego, wzorzec tego, co zrobił].
     # Dla "exec" to wiersz poleceń, dla "socket" rodzina i rodzaj, dla reszty ścieżka, np.
@@ -115,6 +116,11 @@ DEFAULTS = {
     # Zamknięcie ustawień audytu: po starcie linii reguł nie zmieni nikt, także strażnik,
     # aż do restartu instancji. Zmiana `deeds`, `roots` albo `exclude` wymaga wtedy restartu.
     "audit_lock": False,
+    # Katalogi z tym, co rusza przy starcie instancji, zanim ruszy strażnik: jądro, obraz
+    # startowy i program rozruchowy. Strażnik czyta je w swojej ostatniej rundzie przed restartem.
+    "boot": ["/boot"],
+    # Programy, które w tej ostatniej rundzie mogą jeszcze żyć poza strażnikami.
+    "last_alive": ["/usr/lib/systemd/systemd-shutdown"],
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
     "guards": 2,
     "round_interval": [2, 6],

@@ -9,11 +9,12 @@
 
 use std::collections::HashMap;
 use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
 use crate::json::J;
 use crate::obj;
-use crate::observe::{self, ARGV_MAX};
+use crate::observe::ARGV_MAX;
 use crate::sys::{retry, wait, Fail, Fd, Res};
 use crate::wire::{hex, sha256, unhex};
 
@@ -224,8 +225,7 @@ fn rule(action: u32, calls: Option<&[u32]>, conds: &[Cond], text: &[u8]) -> Vec<
 }
 
 fn is_dir(path: &[u8]) -> bool {
-    let st = observe::open(path, libc::O_PATH).and_then(|fd| fd.stat());
-    st.is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    std::fs::metadata(std::ffi::OsStr::from_bytes(path)).is_ok_and(|m| m.is_dir())
 }
 
 /// Reguły, o które prosi nadzorca. Kolejność ma znaczenie: jądro bierze pierwszą pasującą.
@@ -283,15 +283,19 @@ fn rules(spec: &J) -> Res<Vec<Vec<u8>>> {
 /// Pełna kolejka ma gubić zapisy, a nie wstrzymywać procesy: strażnik tylko obserwuje.
 /// Zamknięcie ustawień idzie na końcu, bo po nim nie da się już nic zmienić: wtedy
 /// zostaje to, co jest, a czy to dobre ustawienia, widzi nadzorca w stanie jądra.
+/// Słuchanie zaczyna się po ustawieniach: zmiany, które strażnik zrobił sam, nie są czynem.
 pub fn on(spec: &J) -> Res<()> {
     let (rules, st) = (rules(spec)?, status()?);
     if rules.is_empty() {
         return Err(Fail::Os(libc::ENOSYS)); // zapis audytu nie zna tej architektury
     }
-    listen()?;
-    if st[ENABLED.1] == LOCKED {
-        return Ok(());
+    if st[ENABLED.1] != LOCKED {
+        set_up(spec, &rules, &st)?;
     }
+    listen()
+}
+
+fn set_up(spec: &J, rules: &[Vec<u8>], st: &[u32; 11]) -> Res<()> {
     for (field, value) in [(BACKLOG_WAIT, 0), (BACKLOG_LIMIT, st[BACKLOG_LIMIT.1].max(BACKLOG))] {
         if st[field.1] != value {
             set(field, value)?;
