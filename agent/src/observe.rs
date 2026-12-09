@@ -4,11 +4,13 @@
 //! policy.json w katalogu ustawień linii są odrzucane, więc o zasięgu decyduje właściciel instancji.
 //! O procesach wychodzi też wiersz poleceń, a o połączeniach adresy obu końców.
 //!
-//! Strażnik nie chodzi po ścieżkach od korzenia. Przy narodzinach linii otwiera uchwyt do
-//! każdego zamontowanego systemu plików i potem czyta wyłącznie względem tych uchwytów,
+//! Strażnik nie chodzi po ścieżkach od korzenia. Przed pierwszą rundą linii otwiera uchwyt
+//! do każdego zamontowanego systemu plików i potem czyta wyłącznie względem tych uchwytów,
 //! z zakazem przechodzenia przez montowania i dowiązania (openat2). Coś zamontowanego
 //! później na pilnowanej ścieżce albo na /proc nie zmienia więc tego, co strażnik widzi:
 //! taki odczyt kończy się błędem EXDEV, a błąd jest alarmem.
+//! Linia może się urodzić w obrazie startowym, zanim system cokolwiek zamontuje, dlatego
+//! uchwyty powstają przy pierwszej rundzie, a nie przy narodzinach.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -91,7 +93,7 @@ fn dirname(path: &[u8]) -> &[u8] {
 /// w raporcie o montowaniach, więc podstawienie czegoś przed narodzinami linii nie jest ciche.
 struct Handles(HashMap<Vec<u8>, RawFd>);
 
-static HANDLES: OnceLock<Handles> = OnceLock::new();
+static HANDLES: OnceLock<Option<Handles>> = OnceLock::new();
 
 impl Handles {
     fn collect() -> Res<Handles> {
@@ -116,9 +118,16 @@ impl Handles {
     }
 }
 
-/// Zbiera uchwyty. Raz, przy narodzinach linii.
-pub fn init() -> Res<()> {
-    HANDLES.set(Handles::collect()?).map_err(|_| Fail::Data("uchwyty"))
+/// Woła to strażnik przed każdą rundą. Za pierwszym razem w linii zbiera uchwyty i ładuje
+/// politykę pomiaru IMA: potomkowie dziedziczą jedno i drugie.
+pub fn ready() {
+    HANDLES.get_or_init(|| {
+        let handles = Handles::collect().ok();
+        if let (Some(_), Some(policy)) = (&handles, IMA_POLICY.get()) {
+            let _ = ima_load(policy);
+        }
+        handles
+    });
 }
 
 fn unescape(field: &[u8]) -> Vec<u8> {
@@ -142,7 +151,7 @@ fn unescape(field: &[u8]) -> Vec<u8> {
 }
 
 pub fn open(path: &[u8], flags: i32) -> Res<Fd> {
-    let fds = &HANDLES.get().ok_or(Fail::Data("uchwyty"))?.0;
+    let fds = &HANDLES.get().and_then(Option::as_ref).ok_or(Fail::Data("uchwyty"))?.0;
     let mut mp = path;
     while !fds.contains_key(mp) {
         mp = dirname(mp);
@@ -164,10 +173,15 @@ fn read(path: &str, limit: usize) -> Res<Vec<u8>> {
 }
 
 static ALLOW: OnceLock<Vec<Vec<u8>>> = OnceLock::new(); // dopóki linia nie wczyta swojej polityki, nie wolno czytać niczego
+static IMA_POLICY: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Zasięg odczytu z policy.json w katalogu ustawień linii. Raz, przy jej narodzinach.
+/// Polityka linii z katalogu jej ustawień: zasięg odczytu (policy.json) i to, co jądro ma
+/// mierzyć (ima-policy). Raz, przy narodzinach linii, po ścieżce.
 pub fn load_policy(etc: &str) {
-    let Ok(raw) = read(&format!("{}/policy.json", etc), usize::MAX) else {
+    if let Ok(policy) = std::fs::read(format!("{}/ima-policy", etc)) {
+        let _ = IMA_POLICY.set(policy);
+    }
+    let Ok(raw) = std::fs::read(format!("{}/policy.json", etc)) else {
         return;
     };
     let Some(policy) = crate::json::parse(&raw) else { return };
@@ -288,17 +302,9 @@ struct Stat {
     flags: u64,
 }
 
-impl Proc {
-    fn open(pid: i64) -> Res<Proc> {
-        Ok(Proc(open(format!("/proc/{}", pid).as_bytes(), libc::O_PATH | libc::O_DIRECTORY)?))
-    }
-
-    fn read(&self, name: &str, limit: usize) -> Res<Vec<u8>> {
-        openat2(self.0 .0, name.as_bytes(), libc::O_RDONLY)?.read(limit)
-    }
-
-    fn stat(&self) -> Res<Stat> {
-        let all = text(&self.read("stat", usize::MAX)?);
+impl Stat {
+    fn parse(raw: &[u8]) -> Res<Stat> {
+        let all = text(raw);
         let rest: Vec<&str> = data(all.rfind(')'))?
             .checked_add(2)
             .and_then(|i| all.get(i..))
@@ -312,6 +318,20 @@ impl Proc {
             start: data(field(19)?.parse().ok())?,
             flags: data(field(6)?.parse().ok())?,
         })
+    }
+}
+
+impl Proc {
+    fn open(pid: i64) -> Res<Proc> {
+        Ok(Proc(open(format!("/proc/{}", pid).as_bytes(), libc::O_PATH | libc::O_DIRECTORY)?))
+    }
+
+    fn read(&self, name: &str, limit: usize) -> Res<Vec<u8>> {
+        openat2(self.0 .0, name.as_bytes(), libc::O_RDONLY)?.read(limit)
+    }
+
+    fn stat(&self) -> Res<Stat> {
+        Stat::parse(&self.read("stat", usize::MAX)?)
     }
 
     fn threads(&self) -> Res<usize> {
@@ -572,6 +592,18 @@ fn ima_open(names: &[&str], flags: i32) -> Res<Fd> {
     Err(last)
 }
 
+/// Jądro przyjmuje politykę raz na start systemu, po jednej regule na zapis. Gdy nie
+/// pozwala dopisywać reguł, kolejna próba po prostu się nie udaje.
+fn ima_load(policy: &[u8]) -> Res<()> {
+    let fd = ima_open(&["policy"], libc::O_WRONLY)?;
+    let mut rest = policy;
+    while !rest.is_empty() {
+        let n = retry(|| unsafe { libc::write(fd.0, rest.as_ptr().cast(), rest.len()) })?;
+        rest = &rest[n.clamp(1, rest.len())..];
+    }
+    Ok(())
+}
+
 /// Bez IMA: None. Plik polityki istnieje, dopóki można ją podmienić: "open". Gdy jądro
 /// nie pozwala dopisywać reguł, po załadowaniu polityki plik znika: "sealed".
 fn ima_state() -> Option<&'static str> {
@@ -640,9 +672,10 @@ fn mods() -> Res<Vec<J>> {
 }
 
 /// Po czym nadzorca i inni strażnicy poznają ten proces: pid i czas startu.
+/// Po ścieżce, bo strażnik przedstawia się nadzorcy przed pierwszą rundą.
 pub fn identity() -> Res<(i64, i64)> {
     let pid = std::process::id() as i64;
-    Ok((pid, Proc::open(pid)?.stat()?.start))
+    Ok((pid, Stat::parse(&std::fs::read(format!("/proc/{}/stat", pid))?)?.start))
 }
 
 // --- wejście ------------------------------------------------------------------------

@@ -80,7 +80,7 @@ class Events:
 class Guard:
     """Strażnik od zapowiedzi do śmierci. Dopóki sam się nie zgłosił, nie ma pid."""
 
-    SAVED = ("id", "origin", "pid", "start", "since", "seq", "pending", "asked")
+    SAVED = ("id", "origin", "pid", "start", "since", "seq", "pending", "asked", "heir")
 
     def __init__(self, gid, key, origin, expires):
         self.id, self.key, self.origin = gid, key, origin
@@ -91,10 +91,17 @@ class Guard:
         self.seq = 0
         self.pending = None  # runda, na którą nie ma jeszcze raportu
         self.asked = None  # kiedy ta runda powstała
+        self.heir = None  # zapowiedziany dziedzic tego strażnika
         self.rounds = 0
         self.reconnected = asyncio.Event()
         self.rtask = None
         self.task = None
+
+    @property
+    def inherits(self):
+        """Dziedzic to zapowiedziany strażnik, który ma już swoją pierwszą rundę: zgłosi się
+        po restarcie instancji, z raportem z jej końca. Czeka na to tak długo, jak trwa linia."""
+        return self.pid is None and self.pending is not None
 
     def dump(self):
         return {"key": self.key.hex(), "auth": self.auth.hex(), **{name: getattr(self, name) for name in self.SAVED}}
@@ -104,7 +111,7 @@ class Guard:
         g = cls(data["id"], bytes.fromhex(data["key"]), data["origin"], expires)
         g.auth = bytes.fromhex(data["auth"])  # powstał z pierwszego klucza, a zapadka poszła już dalej
         for name in cls.SAVED:
-            setattr(g, name, data[name])
+            setattr(g, name, data.get(name))
         return g
 
 
@@ -115,7 +122,7 @@ class Line:
     """
 
     def __init__(self, holder):
-        self.holder = holder  # proces, który trzyma usługę przy życiu; nie jest strażnikiem
+        self.holder = holder  # proces, który trzyma linię przy życiu; nie jest strażnikiem
         self.guards = {}  # zapowiedziani i żywi
         self.kin = set()  # pid każdego strażnika linii, także takiego, który się jeszcze nie zgłosił
         self.proc_ids = None  # (pid, start) procesów ze wzorca widzianych od początku linii
@@ -268,7 +275,7 @@ class Supervisor:
             if g:
                 self.events.emit("ALARM", "falszywy-dowod", guard=g.id)
             raise
-        pid, start, holder = me.get("pid"), me.get("start"), me.get("root", 0)
+        pid, start, holder = me.get("pid"), me.get("start"), me.get("root")
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in (pid, start, holder)):
             writer.close()
         elif g is None:
@@ -276,7 +283,7 @@ class Supervisor:
         elif line.guards.get(g.id) is not g:
             writer.close()  # w czasie powitania strażnik albo cała linia przestały istnieć
         else:
-            self.attach(line, g, pid, start, stream)
+            self.attach(line, g, pid, start, stream, holder)
 
     async def run(self):
         """Nadzór nad instancją w tle: rundy linii sprzed restartu nadzorcy i terminy narodzin."""
@@ -288,7 +295,7 @@ class Supervisor:
             n += 1
             now = time.monotonic()
             for g in list(self.line.guards.values()) if self.line else ():
-                if g.pid is None and now > g.expires:
+                if g.pid is None and not g.inherits and now > g.expires:
                     del self.line.guards[g.id]
                     self.events.emit("WARN", "narodziny-nieudane", guard=g.id, parent=g.origin)
             if n % 6 == 0:
@@ -318,10 +325,23 @@ class Supervisor:
         line.guards[g.id] = g
         return g
 
-    def attach(self, line, g, pid, start, stream):
+    def fresh(self, holder):
+        """Nowa linia w miejsce starej. Strażnicy starej zostają bez rund, a wszystko, co
+        nadzorca wiedział o procesach i o jądrze, przepada razem z nią."""
+        for g in self.born():
+            g.task.cancel()
+        self.line = Line(holder)
+        return self.line
+
+    def attach(self, line, g, pid, start, stream, holder):
         """Daje strażnikowi połączenie. Pierwsze ustala, którym jest procesem; każde następne
         musi przyjść z tego samego."""
         if g.pid is None:
+            if g.inherits:
+                # instancja przeszła restart: linia zaczyna się od nowa, ale z kluczem, który zna
+                line = self.fresh(holder)
+                line.guards[g.id] = g
+                self.events.emit("INFO", "linia-po-restarcie", guard=g.id, z=g.origin)
             g.pid, g.start, g.since = pid, start, time.time()
             line.kin.add(pid)
             g.stream = stream
@@ -343,12 +363,10 @@ class Supervisor:
         """
         if self.line is not None:
             self.events.emit("ALARM", "linia-przerwana", guards=len(self.born()), pid=pid)
-            for g in self.born():
-                g.task.cancel()
-        line = self.line = Line(holder)
+        line = self.fresh(holder)
         g = self.expect(line, secrets.token_bytes(32), "dysk")
         await stream.send({"t": "init", "guard_id": g.id, "k0": g.key.hex(), "audit": self.audit_spec()})
-        self.attach(line, g, pid, start, stream)
+        self.attach(line, g, pid, start, stream, holder)
         self.save()
 
     def audit_spec(self):
@@ -371,7 +389,7 @@ class Supervisor:
 
     def want_birth(self, line):
         """Czy w tej rundzie ma się urodzić potomek. Linia sama dopełnia się do zadanej liczby."""
-        return self.baseline is not None and len(line.guards) < self.cfg["guards"]
+        return self.baseline is not None and sum(not g.inherits for g in line.guards.values()) < self.cfg["guards"]
 
     def announce_birth(self, line, parent):
         """Zadanie narodzin. Klucz potomka wynika z klucza rodzica w tej rundzie, więc zna go
@@ -379,6 +397,34 @@ class Supervisor:
         salt = secrets.token_hex(16)
         g = self.expect(line, common.derive(parent.key, b"child" + bytes.fromhex(salt)), parent.id)
         return {"op": "fork", "id": g.id, "salt": salt}
+
+    def announce_heir(self, line, parent):
+        """Zapowiedź dziedzica, czyli potomka, który urodzi się po restarcie instancji.
+
+        Jego pierwsza runda powstaje już teraz. Strażnik wykona ją na samym końcu zamykania
+        systemu i zostawi raport w testamencie (agent/src/will.rs), a dziedzic odda go jak
+        każdy raport z rundy wysłanej przed zerwaniem połączenia. Zapisy jądra, które dziedzic
+        ma włączyć zaraz po narodzinach, idą razem z zapowiedzią: nadzorcy przy tym nie będzie.
+        """
+        task = self.announce_birth(line, parent)
+        parent.heir = task["id"]
+        self.ask(line.guards[parent.heir], self.last_tasks())
+        return {**task, "op": "heir", "round": line.guards[parent.heir].pending, "audit": self.audit_spec()}
+
+    def last_tasks(self):
+        """Ostatnia runda przed restartem: kto jeszcze żyje, co ruszy przy starcie, zanim
+        ruszy dziedzic, i czyny z zamykania, których strażnik nie miał już jak oddać.
+        To drugie to pliki startowe i sam strażnik, czytane prosto z dysku."""
+        b, cfg = self.baseline, self.cfg
+        under = globs([p for d in (*cfg["boot"], cfg["agent_dir"], cfg["agent_etc"]) for p in (d, d + "/**")])
+        files, dirs = ([p for p in ps if under.fullmatch(p)] for ps in (b.regular_files(), b.dirs()))
+        via = "direct" if "direct" in cfg["views"] else "vfs"
+        return [
+            {"op": "procs", "alone": True},
+            *([{"op": "deeds", "max": 3000}] if cfg["deeds"] else []),
+            *({"op": "hash", "paths": files[i:i + 500], "via": via} for i in range(0, len(files), 500)),
+            *({"op": "ls", "dirs": dirs[i:i + 100]} for i in range(0, len(dirs), 100)),
+        ]
 
     # --- rundy ------------------------------------------------------------------------
 
@@ -402,6 +448,8 @@ class Supervisor:
                     tasks = self.factory.tasks(line.ima_seen)
                     if self.want_birth(line):
                         tasks.append(self.announce_birth(line, g))
+                    if g.heir not in line.guards:
+                        tasks.append(self.announce_heir(line, g))
                     self.ask(g, tasks)
                 tasks, asked = g.pending["tasks"], g.asked
                 results = await self.answer(g, self.cfg["round_timeout"])
@@ -567,6 +615,8 @@ class Supervisor:
         b.index()
         b.save(self.baseline_path)
         line.proc_ids = None  # ciągłość procesów liczymy od nowego wzorca
+        for o in line.born():  # testament mówi o plikach wzorca: do nowego wzorca nowi dziedzice
+            line.guards.pop(o.heir, None)
         self.baseline = b
         self.factory = Factory(cfg, b, self.rng)
         self.events.emit(
@@ -596,6 +646,8 @@ class Supervisor:
             return [d for path, r in zip(task["paths"], res["r"]) for d in b.check_hash(path, r, task["via"])]
         if op == "ls":
             return [d for path, r in zip(task["dirs"], res["r"]) for d in b.check_ls(path, r)]
+        if op == "procs" and task.get("alone"):
+            return self.check_alone(res["p"], res["x"])
         if op == "procs":
             out = b.check_procs(res["p"], res["x"], self.cfg["proc_age"], self.is_guard)
             return out + self.check_line(line, res["p"], asked) + self.check_continuity(line, res["p"])
@@ -608,13 +660,38 @@ class Supervisor:
             return self.check_ima(line, task, res)
         if op == "deeds":
             return self.check_deeds(line, res)
-        line.kin.add(res["pid"])  # narodziny strażnika: potomek zgłosi się sam, tu jest tylko jego pid
+        if op == "fork":
+            line.kin.add(res["pid"])  # narodziny strażnika: potomek zgłosi się sam, tu jest tylko jego pid
         return []
 
     def is_guard(self, p):
         """Proces z kodem strażnika tego nadzorcy. Czy należy do linii, wie tylko nadzorca.
-        Strażnik innego nadzorcy jest zwykłym procesem i ocenia go wzorzec."""
-        return p.get("argv") == "%s/guard %s" % (self.cfg["agent_dir"], self.cfg["agent_etc"])
+        Strażnik innego nadzorcy jest zwykłym procesem i ocenia go wzorzec.
+        Strażnik sam dopisuje sobie `@` do nazwy (agent/src/main.rs)."""
+        return p.get("argv") == "@%s/guard %s" % (self.cfg["agent_dir"], self.cfg["agent_etc"])
+
+    def check_alone(self, procs, maps):
+        """Ostatnia runda przed restartem: strażnik zapisuje klucz na dysk, więc nie może tam
+        żyć nic, co by go przeczytało. Poza linią wolno żyć tylko programom z `last_alive`,
+        czyli temu, co kończy system. Każdy z tych procesów ma mieć w pamięci swój plik ze
+        wzorca i żadnego kodu spoza plików, a cudzy kod zdradza też plik, który mapuje.
+        """
+        guard = self.cfg["agent_dir"] + "/guard"
+        ours = ("@%s %s" % (guard, self.cfg["agent_etc"]), "%s %s end" % (guard, self.cfg["agent_etc"]))
+        out, guards = [], set()
+        for p in procs:
+            if p["state"] == "Z" and not p.get("live"):
+                continue  # zakończony, czeka tylko na odebranie
+            exe, argv = p.get("exe"), p.get("argv")
+            known = exe in self.cfg["last_alive"] or (exe == guard and argv in ours)
+            if not (known and p["own"] and not p["anon"] and p["sha"] == self.baseline.entries.get(exe, {}).get("h")):
+                out.append(("ALARM", "restart-ze-swiadkiem", {"path": str(exe), "what": str(argv)[:200], "pid": p["pid"]}))
+            elif exe == guard:
+                guards.add(p["pid"])
+        for path, pid in sorted(maps.items()):
+            if pid in guards and path != guard:
+                out.append(("ALARM", "restart-ze-swiadkiem", {"path": path, "what": "kod zmapowany przez strażnika", "pid": pid}))
+        return out
 
     def check_line(self, line, procs, asked):
         """Linia i procesy z kodem strażnika mają być tym samym zbiorem.
@@ -634,7 +711,7 @@ class Supervisor:
             p = by_pid.get(g.pid)
             if p is None or p["state"] == "Z":
                 out.append(("ALARM", "straznik-martwy", {"what": g.id, "pid": g.pid}))
-                del line.guards[g.id]  # martwy proces nie wróci: linia może od razu urodzić następcę
+                line.guards.pop(g.id, None)  # martwy proces nie wróci: linia może od razu urodzić następcę
                 g.task.cancel()
             elif p["start"] != g.start or not self.is_guard(p):
                 out.append(("ALARM", "straznik-bez-procesu", {"what": g.id, "pid": g.pid}))

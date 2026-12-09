@@ -188,6 +188,7 @@ Druga analiza od strony atakującego pokazała, że trzy słabości mają wspól
 | Strażnicy zamrożeni albo runda przytrzymana w sieci na czas zmiany | Strażnik mierzy własny zegar, a nadzorca drogę rundy: `straznik-wstrzymany`, `runda-przytrzymana` powyżej `hold_max` |
 | Klucz strażnika wypchnięty do pliku wymiany i stamtąd odczytany | Strażnik przypina swoją pamięć, a czy mu się udało, jest w pilnowanym stanie jądra |
 | Wyłączenie zapisów jądra na chwilę | Z `audit_lock` ustawień audytu nie zmieni nikt aż do restartu |
+| Przerwa między zamknięciem systemu a startem strażników: to, co ruszało po strażnikach, zapisywało dysk, a nowa linia powstawała z tego dysku | Testament: strażnik umiera ostatni, zostawia raport z ostatniej rundy i klucz dziedzicowi, a ten rodzi się w obrazie startowym. Obcy proces przy ostatniej rundzie to `restart-ze-swiadkiem`, a restart bez testamentu to `linia-przerwana` |
 
 To, co po łatkach i przeglądzie zostaje otwarte:
 
@@ -195,7 +196,7 @@ To, co po łatkach i przeglądzie zostaje otwarte:
 - z `exec` w `deeds` widać chwilę uruchomienia takiego kodu, ale nie proces sprzed początku linii ani polecenia wpisane do działającego już interpretera,
 - bez `exec` w `deeds` proces żyjący krócej niż `proc_age` nie jest oceniany po wierszu poleceń,
 - stan PID 1: jednostka albo timer, które systemd trzyma tylko w pamięci, nie mają pliku ani procesu, więc widać dopiero proces, który z nich ruszy,
-- przerwa między zamknięciem systemu a startem strażników: przy zamykaniu strażnicy giną pierwsi, więc to, co rusza po nich, może zapisać dysk, a przy starcie posprzątać, zanim powstanie nowa linia z dysku,
+- restart: klucz linii leży na dysku, gdy maszyna jest wyłączona, a kod startowy poza systemem plików nie jest w ostatniej rundzie ([granice testamentu](../docs/pomysly.md#przekazanie-klucza-przez-restart)),
 - katalogi z `exclude` są dla nadzorcy niewidoczne: plik stamtąd wymaga czegoś, co go uruchomi, a to już leży w pilnowanych miejscach,
 - bez `socket` w `deeds` połączenia są tylko próbkowane co kilka sekund, więc krótka wysyłka danych przejdzie,
 - DNS i NTP z `allow_out` są dozwolone, a wysyłkę przez systemowy resolver robi proces ze wzorca,
@@ -207,4 +208,4 @@ To, co po łatkach i przeglądzie zostaje otwarte:
 - usługa z własną przestrzenią montowań może dostać w niej inne pliki niż widzi strażnik, a nadzorca wie tylko, że taką przestrzeń ma,
 - wszystko, co strażnik wie o systemie, pochodzi z `/proc` i z systemu plików tej samej instancji: kod w jądrze, który te odpowiedzi fałszuje, jest poza zasięgiem,
 - blokada jądra utrudnia załadowanie takiego kodu, ale nie restart do systemu bez blokady,
-- root może zmienić konfigurację startu i zrestartować instancję: to zostawia ślad w plikach i w ciągłości strażników, ale nie jest niemożliwe.
+- root może zmienić konfigurację startu i zrestartować instancję: zmianę plików widzi ostatnia runda przed restartem, ale nie jest to niemożliwe.

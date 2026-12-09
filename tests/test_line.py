@@ -187,13 +187,13 @@ class Hello(unittest.TestCase):
         fake, _ = common.keypair()
         server = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(server.close)
-        etc = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, etc)
-        (etc / "agent.json").write_text(json.dumps({"host": "127.0.0.1", "port": server.getsockname()[1]}))
-        (etc / "instance.key").write_text(secret.hex())
-        (etc / "supervisor.pub").write_text(pub)
 
         def first_frame(key):
+            etc = Path(tempfile.mkdtemp())  # każda linia ma swój katalog, a z nim swój zamek
+            self.addCleanup(shutil.rmtree, etc)
+            (etc / "agent.json").write_text(json.dumps({"host": "127.0.0.1", "port": server.getsockname()[1]}))
+            (etc / "instance.key").write_text(secret.hex())
+            (etc / "supervisor.pub").write_text(pub)
             self.addCleanup(stop, start(etc))
             conn = server.accept()[0]
             self.addCleanup(conn.close)
@@ -393,9 +393,26 @@ class Line(unittest.TestCase):
         self.assertEqual(set(before), {g.id for g in self.sup.born()})
         self.assertFalse({"linia-przerwana", "nieznany-straznik", "zapadka-peknieta", "cisza"} & set(self.kinds()))
 
-    def test_8_second_line_is_an_alarm(self):
-        """Nowy początek z dysku przy żywej linii: alarm, niezależnie od tego, kto go zaczął."""
+    def test_8_testament_carries_the_line(self):
+        """Koniec systemu i jego start na jednej maszynie. Strażnicy zostawiają testament,
+        a następny start jest dziedzicem, nie początkiem linii. Maszyna testu nie jest pusta,
+        więc ostatnia runda ma świadków i nadzorca to zgłasza."""
+        old, will = {g.id for g in self.sup.born()}, Path(self.etc) / "heir"
+        wait(lambda: all(g.heir in self.sup.line.guards for g in self.sup.born()), "strażnicy nie dostali dziedziców")
+        subprocess.run([GUARD, self.etc, "end"], check=True, timeout=30)  # to, co robi system na końcu zamykania
+        self.assertTrue(will.exists())
+        self.start_service(self.etc)
+        self.saw("linia-po-restarcie")
+        self.saw("restart-ze-swiadkiem")
+        wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()}, "linia nie odrosła z dziedzica")
+        self.assertFalse(will.exists())
+        self.assertNotIn("linia-przerwana", self.kinds())
+
+    def test_9_second_start_from_disk_is_an_alarm(self):
+        """Nowy początek z dysku, gdy nadzorca zna już linię: alarm, niezależnie od tego, kto go zaczął."""
         old = {g.id for g in self.sup.born()}
+        self.stop_services()
+        subprocess.run([GUARD, self.etc, "end"], check=True, timeout=30)  # czeka, aż zabici puszczą zamek linii
         self.start_service(self.etc)
         self.saw("linia-przerwana")
         wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()},

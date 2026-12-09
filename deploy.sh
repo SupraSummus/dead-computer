@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Przygotowuje instancję, wgrywa linię strażników nadzorcy i (re)startuje jej usługę.
+# Przygotowuje instancję, wgrywa linię strażników nadzorcy i zaczyna ją od nowa.
 # Instancję wskazuje zmienna INSTANCJA (katalog instancje/NAZWA u nadzorcy). Każdy krok
 # można powtarzać: bez zmian w repo nie zmienia nic na instancji.
 #
 # Linia leży na instancji pod nazwą swojego nadzorcy, więc kilku nadzorców nie wchodzi
-# sobie w drogę. Wspólne są utwardzenie systemu i szablon usługi.
+# sobie w drogę. Wspólne są utwardzenie systemu i skrypt obrazu startowego.
+# Zakłada Debiana albo Ubuntu: GRUB, initramfs-tools i systemd.
 set -euo pipefail
 export NADZORCA=$(realpath "${NADZORCA:-$(dirname "$0")}")  # katalog nadzorcy: domyślnie repo
 cd "$(dirname "$0")"
@@ -23,7 +24,7 @@ RUST_TARGET="$("${SSH[@]}" "$TARGET" uname -m)-unknown-linux-musl"
 (cd agent && cargo build --quiet --release --target "$RUST_TARGET")
 
 tar -cf - \
-  -C "$PWD/agent" policy.json ima-policy guardian@.service \
+  -C "$PWD/agent" policy.json ima-policy initramfs install.sh \
   -C "$PWD/agent/target/$RUST_TARGET/release" guard \
   -C "$NADZORCA/instancje/$INSTANCJA/state/keys" instance.key \
   -C "$NADZORCA/state/keys" supervisor.pub |
@@ -50,15 +51,23 @@ tar -cf - \
     grep -q '\[confidentiality\]' /sys/kernel/security/lockdown ||
       echo confidentiality | sudo tee /sys/kernel/security/lockdown >/dev/null
 
-    sudo install -d -m 755 $DIR
-    sudo install -d -m 700 $ETC
-    sudo install -m 755 \$T/guard $DIR/
-    sudo install -m 600 \$T/instance.key \$T/supervisor.pub \$T/policy.json \$T/ima-policy $ETC/
-    echo '{\"host\": \"$HOST\", \"port\": $PORT}' | sudo install -m 600 /dev/stdin $ETC/agent.json
-    sudo install -m 644 \$T/guardian@.service /etc/systemd/system/
+    # Stara linia kończy pracę, zanim zmieni się jej plik: po nim to polecenie ją poznaje.
+    # Wdrożenie zaczyna nową linię, więc testament starej nie może zostać.
+    if [ -x $DIR/guard ]; then sudo $DIR/guard $ETC end >/dev/null 2>&1 || true; fi
+    sudo rm -f $ETC/heir
+    # linia sprzed przejścia do obrazu startowego była usługą systemd
+    sudo systemctl disable --quiet --now guardian@$NAME 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/guardian@.service
+
+    BOOT=/etc/initramfs-tools/scripts/init-bottom/guardian
+    sudo cmp -s \$T/initramfs \$BOOT || NEW=1
+    (cd \$T && sudo sh install.sh / $NAME $HOST $PORT)
+    if [ -n \"\$NEW\" ]; then sudo update-initramfs -u; fi
     rm -rf \$T
-    sudo systemctl daemon-reload
-    sudo systemctl enable --quiet guardian@$NAME
-    sudo systemctl restart guardian@$NAME
-    systemctl is-active guardian@$NAME
+
+    # Linia rusza tak samo jak w obrazie startowym: poza usługami i sesjami, w głównej
+    # grupie procesów. Inaczej systemd zabiłby ją przy zamykaniu razem z tą sesją SSH.
+    sudo sh -c 'echo \$\$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null; $DIR/guard $ETC </dev/null >/dev/null 2>&1 &'
+    sleep 2
+    pgrep -f '^@$DIR/guard ' >/dev/null && echo aktywna
   "

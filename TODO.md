@@ -6,7 +6,7 @@ Tu jest tylko praca do wykonania.
 ## Najpierw: sprawdzić na prawdziwej instancji
 
 Sprawdzone na Debianie 13 z jądrem 6.12, u dwóch dostawców (próba na sucho z restartem, bez niewyjaśnionych alarmów):
-wdrożenie i nowy wzorzec, usługa pod systemd, ładowanie polityki IMA, format `ima-sig` z sha256,
+wdrożenie i nowy wzorzec, format `ima-sig` z sha256,
 zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci podręcznej na FAT i tmpfs,
 przypięcie pamięci strażnika przy blokadzie jądra (`mlock=True` we wzorcu),
 strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known`.
@@ -25,7 +25,7 @@ strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known
 - Ścieżka względna w zapisie audytu jest doklejana do katalogu bieżącego procesu.
   Przy wywołaniu względem uchwytu katalogu (`rm -rf` na drzewie) wychodzi ścieżka, której nie było.
 - `audit_lock`: nie było jak sprawdzić w teście, bo zamknięcia nie cofa nic poza restartem.
-  Sprawdzić, czy po restarcie usługi strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
+  Sprawdzić, czy po restarcie linii strażnik niczego nie próbuje zmienić i czy demon audytu dystrybucji nie dokłada własnych reguł przed nim.
 - `hold_max`: doba kalibracji. Hiperwizor i gubione pakiety też wstrzymują, więc próg wynika z pomiaru.
 - Numery wywołań dla programów 32-bitowych na ARM w `CALLS` są spisane z pamięci, bez nagłówków jądra pod ręką.
 - IMA na starszym jądrze: tam katalog i plik listy nie są dowiązaniami, a polityka może się ładować inaczej.
@@ -34,12 +34,10 @@ strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known
 
 - Ustawienie instancji zastępuje całą listę, więc wyjątek jednej dystrybucji trafia dziś do domyślnego `exclude`.
   Instancja powinna móc dopisać własne wyjątki.
-- Na jądrze bez zapisywalnej polityki IMA plik `ima/policy` znika po pierwszym załadowaniu.
-  Każdy następny start usługi zostawia wtedy w dzienniku błąd, który nic nie znaczy.
 - Lista luk „zostaje otwarte” w `ctf/README.md` powtarza punkty stąd.
   Opis luki zostawić w jednym miejscu, a w drugim odesłać.
-- Politykę IMA ładuje usługa, zawsze, a zapis czynów włącza strażnik, gdy nadzorca o to poprosi.
-  Wybrać jedną drogę dla obu.
+- Politykę IMA strażnik ładuje zawsze, a zapis czynów włącza, gdy nadzorca o to poprosi.
+  O obu powinien decydować nadzorca.
 - Gdy `deeds` przejdzie kalibrację: sprawdzić, czy próbki wykrywają jeszcze coś, czego czyny nie widzą.
   Dotyczy oceny wiersza poleceń po `proc_age` oraz próbek połączeń, nasłuchów, montowań i modułów.
 - Zdarzenia na ekranie nadzorcy są zwijane po ścieżce, a przy czynie to plik wykonywalny: kolejne czyny tego samego programu widać tylko w `events.jsonl`.
@@ -52,6 +50,7 @@ strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known
 - Błąd w kodzie strażnika (panika) kończy proces, a nadzorca widzi martwego strażnika.
   W Pythonie taki błąd był wynikiem zadania.
   Sprawdzić, czy dane pisane przez atakującego potrafią tak zabijać strażników raz za razem.
+- Test linii nie przeszedł raz na kilkanaście przebiegów i nie udało się tego powtórzyć: nie wiadomo, który test.
 - Test linii działa bez roota, więc strażnicy nie widzą w nim wierszy poleceń innych strażników.
   To, że cudza linia nie jest fałszywym strażnikiem, sprawdza dziś tylko prawdziwa instancja.
 
@@ -76,40 +75,29 @@ Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorc
 - Talia losuje pliki bez zwracania, więc po sprawdzeniu plik jest bezpieczny do końca przejścia.
 - Czas zmiany i numer i-węzła pliku: nie są zbierane, a zdradzają podmianę na czas odczytu.
 - Znaczniki fanotify w `/proc/*/fdinfo`.
-- Audyt od startu jądra (`audit=1` w wierszu poleceń, w `deploy.sh`).
-  Proces powstały, zanim audyt był włączony, nie jest zapisywany, gdy sam zmieni program.
 - Wywołania x32 na x86_64 mają numery, których reguła audytu nie obejmuje.
   Debian ma je wyłączone: sprawdzić i pilnować tego ustawienia.
 
-## Plan: ciągłość przez restart
+## Ciągłość przez restart
 
-Po co: [przekazanie klucza przez restart](docs/pomysly.md#przekazanie-klucza-przez-restart).
+Jak to działa: [przekazanie klucza przez restart](docs/pomysly.md#przekazanie-klucza-przez-restart).
+Sprawdzone w maszynie wirtualnej (`tests/vm.py`: Ubuntu 24.04, systemd 255, initramfs-tools), bez programu rozruchowego na dysku.
 
-Strażnik jest już jednym statycznym programem w Ruście (`agent/`), więc da się go włożyć do obrazu startowego.
-Zostało z tamtego kroku: klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
-
-Następny krok: strażnik w obrazie startowym i przy końcu zamykania, z przekazaniem klucza przez dysk.
-Budowa obrazu zależy od dystrybucji, więc należy do `deploy.sh`.
-Sieć w obrazie nie jest potrzebna: strażnik przejmuje tam klucz, a łączy się, gdy system postawi sieć.
-
-Próba w maszynie wirtualnej (Ubuntu 24.04, systemd 255, initramfs-tools) pokazała, że to działa bez zmiany PID 1:
-- Proces uruchomiony w obrazie po zamontowaniu korzenia, a przed pierwszym programem z dysku, żyje dalej pod systemd.
-  Do nowego korzenia wchodzi przez deskryptor katalogu otwarty przed przełączeniem.
-  Jego `/proc/PID/exe` wskazuje wtedy na skasowany plik z obrazu.
-- `systemd-shutdown` nie zabija procesu, którego `argv[0]` zaczyna się od `@`.
-  Program w `/usr/lib/systemd/system-shutdown/` budzi strażnika, gdy poza nim żyje już tylko `systemd-shutdown`.
-- Korzeń jest wtedy tylko do odczytu; strażnik przełącza go na chwilę do zapisu i zapisuje klucz.
-- Obcy proces z nazwą od `@` też przeżywa, o ile wyszedł z grupy swojej usługi.
-  Strażnik go widzi, nie zapisuje klucza, a następny start jest początkiem linii.
-
-Zostaje do zrobienia:
-- Co dokładnie strażnik sprawdza przed zapisem klucza.
-  Kandydaci: jądro, obraz startowy, program rozruchowy, kod startowy poza systemem plików i kolejność startu w UEFI.
-- `systemd-shutdown` uruchamia programy z tego katalogu naraz.
-  Strażnik musi więc sprawdzić, że jest tam sam, i policzyć procesy jeszcze raz po sprawdzeniu plików.
-- Wykrywanie fałszywych strażników patrzy na plik programu, a ten jest teraz skasowanym plikiem z obrazu.
-- Dystrybucje z dracutem wracają przy zamykaniu do obrazu startowego: nie sprawdzone.
-- Test restartu w maszynie wirtualnej jako część repo.
+- Prawdziwa instancja: GRUB, osobny `/boot` i partycja EFI, `deploy.sh` z nową linią.
+  Ustawić `boot` tak, żeby ostatnia runda obejmowała wszystko, z czego maszyna startuje.
+- Czyny ze startu systemu: dziedzic widzi je wszystkie, więc `deed_known` trzeba skalibrować także na restart.
+- Reguła katalogu dodana w obrazie startowym obejmuje to, co wtedy jest zamontowane, i to, co obraz przenosi do nowego korzenia.
+  Sprawdzić, czy zapis w systemie plików zamontowanym później (np. osobny `/var`) jest czynem.
+- PID 1 powstaje przed dziedzicem, więc jądro nie zapisuje jego własnych czynów (np. dowiązań po `systemctl enable`).
+  Daje je `audit=1` w wierszu poleceń jądra, ale wtedy bez demona audytu jądro odkłada zapisy dla niego, a po zapełnieniu kolejki liczy każdy jako zgubiony.
+  Licznik `zgubione` w stanie jądra rośnie wtedy bez przerwy i przestaje cokolwiek znaczyć.
+- Politykę IMA strażnik ładuje sam, przy pierwszej rundzie: nie sprawdzone na prawdziwej instancji.
+  Start systemu do tej chwili nie jest mierzony; ładowanie przy narodzinach wymaga odczytu `securityfs` bez uchwytów.
+- Testament niesie reguły audytu z chwili zapowiedzi dziedzica, więc zmiana `deeds` tuż przed restartem dociera do jądra dopiero z następnym.
+- `last_alive`: lista programów, które mogą żyć obok strażnika przy ostatniej rundzie, jest spisana dla systemd.
+- Dystrybucje z dracutem wracają przy zamykaniu do obrazu startowego: nie sprawdzone, `agent/install.sh` zna tylko initramfs-tools.
+- Ostatnia runda oddaje najwyżej 3000 czynów z zamykania systemu: zmierzyć, ile ich jest naprawdę.
+- Klucz zapadki w pamięci, której nie widzi nawet jądro (`memfd_secret`), i kod strażnika z zapieczętowanego `memfd`.
 
 Do decyzji: stały klucz nadzorcy w powitaniu.
 Chroni tylko przed kimś, kto zna klucz instancji i siedzi na drodze pakietów, a nie może zmienić plików strażnika.
@@ -122,7 +110,5 @@ Skąd ta lista: [trzy warunki ochrony od środka](docs/pomysly.md#od-środka-trz
 
 - Otwarcie urządzenia blokowego jako czyn: zapis prosto na dysk omija dziś i wzorzec, i zapisy jądra.
 - Obserwacja stanu PID 1: jednostki i timery, które systemd trzyma w pamięci, oraz to, co uruchomi przy zamykaniu.
-- Pomiar z zewnątrz przy każdym restarcie.
-  Między zamknięciem systemu a startem strażników nikt nie pilnuje, a nowa linia powstaje z dysku.
 - IMA z podpisami nadzorcy: wymuszanie zamiast obserwacji.
   Do decyzji właściciela, bo blokuje, a strażnik ma tylko obserwować.
