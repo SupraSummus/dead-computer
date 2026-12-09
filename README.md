@@ -16,7 +16,7 @@ Znane luki: [ctf/README.md](ctf/README.md).
 - **Dzwoni instancja.** Jedno szyfrowane połączenie, bez TLS i certyfikatów. Po początku linii klucz połączenia wynika z klucza, który istnieje tylko w pamięci strażnika.
 - **Wąski słownik.** Strażnik wysyła hashe i metadane, nigdy treść plików. Polityka na instancji (`agent/policy.json`) ogranicza, gdzie wolno mu zajrzeć.
 - **Zapadka kluczy.** Klucz strażnika istnieje tylko w jego pamięci i zmienia się co rundę. Restart, podmiana albo cofnięcie systemu zrywają łańcuch.
-- **Linia strażników.** Z dysku powstaje tylko pierwszy strażnik, kolejni są kopiami żywych. Nowy początek linii jest alarmem.
+- **Linia strażników.** Z dysku powstaje tylko pierwszy strażnik, kolejni są kopiami żywych. Nowy początek linii jest alarmem. Restart nadzorcy nim nie jest: nadzorca pamięta linię na dysku.
 - **Czyny procesów.** Jądro zapisuje to, czym proces zmienia system, w chwili, gdy to robi: uruchomienie programu, zapis do pliku, gniazdo sieciowe, montowanie, moduł jądra. Nadzorca wymaga, żeby każdy czyn był wyjaśniony. Tego, co zdarzyło się między dwiema obserwacjami, nie da się już cofnąć bez śladu.
 - **Zegar strażnika.** Strażnik mierzy, czy nikt go nie wstrzymał, a nadzorca, czy runda nie stała w drodze. Kto wybiera chwilę obserwacji, ten zdąży przed nią posprzątać.
 - **Losowe rundy.** Nadzorca losuje, co, jak i kiedy strażnik sprawdzi.

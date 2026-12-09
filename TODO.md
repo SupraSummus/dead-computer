@@ -61,8 +61,8 @@ Sprawdzone na dwóch serwerach, które pilnują się nawzajem, z trzecim nadzorc
 
 - Alarm nadzorcy postawionego na instancji zostaje w jego dzienniku, dopóki ktoś go stamtąd nie pobierze.
   Potrzebny jest kanał, którym alarm sam dociera do właściciela.
-- Zmiana ustawień wymaga restartu nadzorcy, a restart zrywa jego linie.
-  Pozostali nadzorcy zgłaszają wtedy `proces-zrestartowany`: słusznie, ale to szum przy każdej zmianie.
+- Restart nadzorcy na instancji nie zrywa już jego linii, ale sam nadzorca jest tam procesem ze wzorca.
+  Pozostali nadzorcy zgłaszają wtedy `proces-zrestartowany`: słusznie, ale to szum przy każdej zmianie ustawień.
 - Nadzorca na instancji nie ma własnej ochrony.
   Root tej instancji może czytać i zmieniać jego pamięć i pliki, a sąsiad widzi z tego tylko zmianę plików.
 - Reguły audytu są jedne na całe jądro, a każda linia prosi o swoje.
