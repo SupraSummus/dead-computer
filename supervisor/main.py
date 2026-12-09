@@ -104,7 +104,8 @@ DEFAULTS = {
     # wymaga, żeby każde było wyjaśnione. Lista nazw ze słownika strażnika: CALLS w
     # agent/src/audit.rs i "write". Niepusta oznacza, że jądro instancji ma audyt: bez niego linia
     # strażników nie powstanie. Ustawienia audytu należą do stanu jądra we wzorcu, więc
-    # po zmianie tej listy zbierz nowy wzorzec.
+    # po zmianie tej listy zbierz nowy wzorzec. Reguły włącza pierwszy strażnik linii:
+    # zmiana tej listy, `roots` albo `exclude` dociera do jądra z nową linią (`deploy.sh`).
     "deeds": [],
     # Wyjaśnione czyny: [nazwa, wzorzec pliku wykonywalnego, wzorzec tego, co zrobił].
     # Dla "exec" to wiersz poleceń, dla "socket" rodzina i rodzaj, dla reszty ścieżka, np.

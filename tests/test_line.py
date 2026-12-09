@@ -236,9 +236,10 @@ class Line(unittest.TestCase):
                    guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5, hold_max=1,
                    deeds=DEEDS if cls.audit else [],
                    deed_known=[["exec", "/**", "** znany-czyn"], ["write", "/**", "**/znany-czyn"]])
+        cls.cfg, cls.home = cfg, home
         cls.sup = Supervisor(cfg, home / "state", "proba")
         cls.other = Supervisor(cfg, other / "state", "druga")
-        front = Front(cfg, state, [cls.sup, cls.other])
+        cls.front = front = Front(cfg, state, [cls.sup, cls.other])
         cls.loop = asyncio.new_event_loop()
         ready = threading.Event()
 
@@ -247,7 +248,7 @@ class Line(unittest.TestCase):
             cls.port = server.sockets[0].getsockname()[1]
             cfg["listen_port"] = cls.port
             ready.set()
-            await asyncio.gather(server.serve_forever(), cls.sup.ticker())
+            await asyncio.gather(server.serve_forever(), cls.sup.run())
 
         threading.Thread(target=lambda: cls.loop.run_until_complete(serve()), daemon=True).start()
         ready.wait(5)
@@ -368,6 +369,29 @@ class Line(unittest.TestCase):
         wait(lambda: self.kinds().count("wzorzec-gotowy") > before, "nowy wzorzec nie powstał")
         self.assertIs(self.sup.line, line)
         self.assertEqual(len(self.sup.born()), GUARDS)
+
+    def test_7_supervisor_restart_keeps_the_line(self):
+        """Nadzorca pamięta linię na dysku: po jego restarcie wracają ci sami strażnicy,
+        z tymi samymi kluczami, i kończą rundę, którą restart przerwał."""
+        cls, old, done = type(self), self.sup, threading.Event()
+        before = {g.id: (g.pid, g.seq) for g in old.born()}
+
+        def restart():
+            for g in old.line.guards.values():  # proces nadzorcy ginie razem z połączeniami
+                if g.task:
+                    g.task.cancel()
+            cls.sup = Supervisor(self.cfg, self.home / "state", "proba")
+            self.front.instances[0] = cls.sup
+            self.front.by_line[common.line_id(cls.sup.instance_key)] = cls.sup
+            self.loop.create_task(cls.sup.run())
+            done.set()
+
+        self.loop.call_soon_threadsafe(restart)
+        done.wait(5)
+        self.assertEqual({g.id: g.pid for g in self.sup.born()}, {gid: pid for gid, (pid, _) in before.items()})
+        wait(lambda: all(g.stream and g.seq > before[g.id][1] + 2 for g in self.sup.born()), "strażnicy nie wrócili do nadzorcy")
+        self.assertEqual(set(before), {g.id for g in self.sup.born()})
+        self.assertFalse({"linia-przerwana", "nieznany-straznik", "zapadka-peknieta", "cisza"} & set(self.kinds()))
 
     def test_8_second_line_is_an_alarm(self):
         """Nowy początek z dysku przy żywej linii: alarm, niezależnie od tego, kto go zaczął."""

@@ -236,7 +236,7 @@ Kolejność pracy jest w [TODO.md](../TODO.md#plan-strażnik-w-ruście-i-ciągł
 | Wzorzec u nadzorcy | Jest. Obejmuje cały dysk z jawną listą wyjątków. Zbiera go pierwszy strażnik z samej instancji, więc to zaufanie przy pierwszym użyciu. |
 | Porównanie z paczkami dystrybucji | Brak. |
 | Wąski protokół i polityka ścieżek | Jest. |
-| Zapadka | Jest, osobna dla każdego strażnika. Przetrwa zerwanie połączenia, nie przetrwa restartu nadzorcy. Każde połączenie strażnika jest szyfrowane kluczem z jego pamięci, sam klucz instancji z dysku nie wystarcza. |
+| Zapadka | Jest, osobna dla każdego strażnika. Przetrwa zerwanie połączenia i restart nadzorcy, który swoją połowę linii trzyma na dysku. Każde połączenie strażnika jest szyfrowane kluczem z jego pamięci, sam klucz instancji z dysku nie wystarcza. |
 | Fabryka | Zostało z niej losowanie rund: które pliki, którą z dwóch dróg odczytu, jakie sprawdzenia. Strażnicy są jednakowi. Wymiana pokoleń i droga przez debugfs zostały usunięte: po przejściu na dziedziczenie kodu nie wykrywały niczego, czego nie widzi reszta. |
 | Strażnik rodzi strażnika | Jest. Z plików instancji powstaje tylko pierwszy strażnik linii. Następni są kopiami żywych, z kluczem wyliczonym z klucza rodzica, i niczego nie czytają przy tym z dysku. Rodzą się, gdy brakuje do zadanej liczby. Nowy początek linii jest alarmem. Osobnego agenta nie ma. |
 | Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |

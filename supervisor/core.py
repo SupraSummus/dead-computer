@@ -80,6 +80,8 @@ class Events:
 class Guard:
     """Strażnik od zapowiedzi do śmierci. Dopóki sam się nie zgłosił, nie ma pid."""
 
+    SAVED = ("id", "origin", "pid", "start", "since", "seq", "pending", "asked")
+
     def __init__(self, gid, key, origin, expires):
         self.id, self.key, self.origin = gid, key, origin
         self.auth = common.derive(key, b"auth")  # sekret każdego połączenia tego strażnika
@@ -87,10 +89,23 @@ class Guard:
         self.pid = self.start = self.since = None
         self.stream = None
         self.seq = 0
+        self.pending = None  # runda, na którą nie ma jeszcze raportu
+        self.asked = None  # kiedy ta runda powstała
         self.rounds = 0
         self.reconnected = asyncio.Event()
         self.rtask = None
         self.task = None
+
+    def dump(self):
+        return {"key": self.key.hex(), "auth": self.auth.hex(), **{name: getattr(self, name) for name in self.SAVED}}
+
+    @classmethod
+    def load(cls, data, expires):
+        g = cls(data["id"], bytes.fromhex(data["key"]), data["origin"], expires)
+        g.auth = bytes.fromhex(data["auth"])  # powstał z pierwszego klucza, a zapadka poszła już dalej
+        for name in cls.SAVED:
+            setattr(g, name, data[name])
+        return g
 
 
 class Line:
@@ -109,6 +124,21 @@ class Line:
     def born(self):
         return [g for g in self.guards.values() if g.pid is not None]
 
+    def dump(self):
+        return {
+            "holder": self.holder, "kin": list(self.kin), "ima_seen": self.ima_seen,
+            "proc_ids": None if self.proc_ids is None else list(self.proc_ids),
+            "guards": [g.dump() for g in self.guards.values()],
+        }
+
+    @classmethod
+    def load(cls, data, expires):
+        line = cls(data["holder"])
+        line.kin, line.ima_seen = set(data["kin"]), data["ima_seen"]
+        line.proc_ids = None if data["proc_ids"] is None else {tuple(p) for p in data["proc_ids"]}
+        line.guards = {g["id"]: Guard.load(g, expires) for g in data["guards"]}
+        return line
+
 
 class Front:
     """Jeden nasłuch dla wszystkich instancji. Instancję poznajemy po nazwie linii z powitania,
@@ -126,7 +156,7 @@ class Front:
         server = await asyncio.start_server(self.on_conn, self.cfg["listen_host"], self.cfg["listen_port"])
         self.events.emit("INFO", "nadzorca-start", port=self.cfg["listen_port"],
                          instancje=",".join(s.name for s in self.instances))
-        tickers = [asyncio.create_task(s.ticker()) for s in self.instances]
+        tickers = [asyncio.create_task(s.run()) for s in self.instances]
         try:
             async with server:
                 await server.serve_forever()
@@ -173,12 +203,42 @@ class Supervisor:
         self.factory = Factory(cfg, self.baseline, self.rng) if self.baseline else None
         self.ima_ignore = globs(cfg["ima_ignore"])
         self.deed_known = [(name, globs([exe]), globs([what])) for name, exe, what in cfg["deed_known"]]
-        self.line = None
+        self.line_path = str(self.state / "line.json")
+        self.line, self.counter = self.load()
         self.rounds = 0
-        self.counter = 0
         self.enrolling = asyncio.Lock()
         mode = "pilnowanie" if self.baseline else "brak wzorca, pierwszy strażnik go zbierze"
-        self.events.emit("INFO", "instancja-start", tryb=mode)
+        self.events.emit("INFO", "instancja-start", tryb=mode, guards=len(self.born()))
+
+    # --- pamięć linii -----------------------------------------------------------------
+    # Ciągłość ma dwie strony. Strażnik trzyma klucz tylko w pamięci, bo jego maszynie nie
+    # ufamy: restart ma go zgubić. Nadzorcy ufamy, więc on swoją połowę trzyma na dysku,
+    # a jego restart jest dla linii zerwaniem połączenia, nie nowym początkiem.
+    # Strażnik czeka na nadzorcę tyle, ile na każde zerwane połączenie (`RECONNECT_LIMIT`
+    # w agent/src/main.rs): dłuższa przerwa kończy linię.
+
+    def save(self):
+        """Zapisuje linię. Dzieje się to przed wysłaniem każdej rundy, więc plik mówi zawsze
+        o chwili między rundami: po starcie z tego pliku nadzorca wysyła tę samą rundę jeszcze
+        raz, a strażnik wykona ją albo powtórzy raport, który już wysłał.
+
+        Plik starszy niż ostatnia runda, np. po awarii zasilania nadzorcy, ma klucze, których
+        strażnicy już nie mają: linia wtedy pęka i zaczyna się od nowa, z alarmem.
+        """
+        tmp = self.line_path + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"counter": self.counter, **self.line.dump()}, f)
+        os.replace(tmp, self.line_path)
+
+    def load(self):
+        """Linia i licznik strażników sprzed restartu nadzorcy. Zapowiedziani strażnicy
+        dostają nowy termin na zgłoszenie."""
+        try:
+            with open(self.line_path) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None, 0
+        return Line.load(data, time.monotonic() + self.cfg["round_timeout"] + 30), data["counter"]
 
     def born(self):
         return self.line.born() if self.line else []
@@ -193,7 +253,7 @@ class Supervisor:
         line, gid = self.line, hello.get("guard")
         g = line.guards.get(gid) if line and isinstance(gid, str) else None
         if gid is not None and g is None:
-            # zwykle strażnik sprzed restartu nadzorcy albo z poprzedniej linii: jego klucza już nie znamy
+            # zwykle strażnik z poprzedniej linii: jego klucza już nie znamy
             self.events.emit("WARN", "nieznany-straznik", guard=str(gid)[:16])
             writer.write(common.pack({"t": "unknown"}))
             writer.close()
@@ -218,7 +278,10 @@ class Supervisor:
         else:
             self.attach(line, g, pid, start, stream)
 
-    async def ticker(self):
+    async def run(self):
+        """Nadzór nad instancją w tle: rundy linii sprzed restartu nadzorcy i terminy narodzin."""
+        for g in self.born():
+            g.task = asyncio.create_task(self.guard_life(self.line, g))
         n = 0
         while True:
             await asyncio.sleep(10)
@@ -259,7 +322,7 @@ class Supervisor:
         """Daje strażnikowi połączenie. Pierwsze ustala, którym jest procesem; każde następne
         musi przyjść z tego samego."""
         if g.pid is None:
-            g.pid, g.start, g.since = pid, start, time.monotonic()
+            g.pid, g.start, g.since = pid, start, time.time()
             line.kin.add(pid)
             g.stream = stream
             self.events.emit("INFO", "straznik-start", guard=g.id, pid=pid, z=g.origin)
@@ -276,6 +339,7 @@ class Supervisor:
         """Początek linii: jedyny strażnik, który powstaje z plików instancji i dostaje klucz
         na słowo klucza z dysku. Dlatego każdy początek poza pierwszym jest alarmem: poprzednia
         linia przepadła razem ze swoją ciągłością, niezależnie od tego, kto zaczyna nową.
+        Nadzorca pamięta linię przez własny restart, więc „pierwszy" znaczy: pierwszy w ogóle.
         """
         if self.line is not None:
             self.events.emit("ALARM", "linia-przerwana", guards=len(self.born()), pid=pid)
@@ -285,6 +349,7 @@ class Supervisor:
         g = self.expect(line, secrets.token_bytes(32), "dysk")
         await stream.send({"t": "init", "guard_id": g.id, "k0": g.key.hex(), "audit": self.audit_spec()})
         self.attach(line, g, pid, start, stream)
+        self.save()
 
     def audit_spec(self):
         """Które zapisy jądra ma włączyć pierwszy strażnik linii.
@@ -326,17 +391,22 @@ class Supervisor:
         g.stream = None
 
     async def guard_life(self, line, g):
+        """Rundy jednego strażnika, aż odpadnie. Zaczyna od rundy, którą zastał: po restarcie
+        nadzorcy to runda wysłana przed nim."""
         try:
             while True:
-                async with self.enrolling:
-                    if not os.path.exists(self.baseline_path):  # nie było go albo właściciel go usunął
-                        await self.enroll(line, g)
-                tasks = self.factory.tasks(line.ima_seen)
-                if self.want_birth(line):
-                    tasks.append(self.announce_birth(line, g))
-                asked = time.monotonic()
-                results = await self.round(g, tasks, self.cfg["round_timeout"])
-                self.evaluate(line, g, tasks, results, asked)
+                if g.pending is None:
+                    async with self.enrolling:
+                        if not os.path.exists(self.baseline_path):  # nie było go albo właściciel go usunął
+                            await self.enroll(line, g)
+                    tasks = self.factory.tasks(line.ima_seen)
+                    if self.want_birth(line):
+                        tasks.append(self.announce_birth(line, g))
+                    self.ask(g, tasks)
+                tasks, asked = g.pending["tasks"], g.asked
+                results = await self.answer(g, self.cfg["round_timeout"])
+                if self.factory:  # runda sprzed restartu nadzorcy mogła zbierać wzorzec, którego nie dokończył
+                    self.evaluate(line, g, tasks, results, asked)
                 await asyncio.sleep(self.rng.uniform(*self.cfg["round_interval"]))
         except RatchetBreak as e:
             self.events.emit("ALARM", "zapadka-peknieta", guard=g.id, seq=g.seq, why=str(e))
@@ -346,16 +416,31 @@ class Supervisor:
             self.events.emit("ALARM", "raport-nieczytelny", guard=g.id, why=type(e).__name__)
         except IO_ERRORS:
             pass
-        except asyncio.CancelledError:
-            pass
         finally:
             self.drop_stream(g)
-            line.guards.pop(g.id, None)
+        # Tu dochodzi tylko strażnik, który sam odpadł. Przerwane zadanie to koniec pracy
+        # nadzorcy albo strażnik, którego ktoś już zdjął z linii.
+        line.guards.pop(g.id, None)
+        self.save()
+
+    def ask(self, g, tasks):
+        """Układa rundę i zapisuje linię razem z nią, zanim cokolwiek pójdzie do strażnika."""
+        g.pending = {"t": "round", "seq": g.seq + 1, "nonce": secrets.token_hex(16), "tasks": tasks}
+        g.asked = time.time()
+        self.save()
 
     async def round(self, g, tasks, timeout):
-        """Jeden obrót zapadki: zadania, podpisany raport, nowy klucz."""
-        rnd = {"t": "round", "seq": g.seq + 1, "nonce": secrets.token_hex(16), "tasks": tasks}
-        asked = time.monotonic()
+        self.ask(g, tasks)
+        return await self.answer(g, timeout)
+
+    async def answer(self, g, timeout):
+        """Jeden obrót zapadki: wysłana runda, podpisany raport, nowy klucz.
+
+        Od raportu do końca oceny wyników nadzorca nie oddaje sterowania, więc zapis linii
+        nigdy nie trafia między nowy klucz a ocenę.
+        """
+        rnd, tasks = g.pending, g.pending["tasks"]
+        sent = time.monotonic()
         msg = await self.exchange(g, rnd, timeout)
         body, sig = msg.get("body"), msg.get("mac")
         if not isinstance(body, str) or not isinstance(sig, str):
@@ -374,9 +459,10 @@ class Supervisor:
             raise RatchetBreak("raport nie odpowiada zadaniom")
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in (gap, took)):
             raise RatchetBreak("raport bez zegara strażnika")
-        self.check_hold(g, gap / 1000, time.monotonic() - asked - took / 1000)
+        self.check_hold(g, gap / 1000, time.monotonic() - sent - took / 1000)
         g.key = common.advance(g.key, raw)
         g.seq += 1
+        g.pending = None
         g.rounds += 1
         self.rounds += 1
         return results
@@ -548,7 +634,8 @@ class Supervisor:
             p = by_pid.get(g.pid)
             if p is None or p["state"] == "Z":
                 out.append(("ALARM", "straznik-martwy", {"what": g.id, "pid": g.pid}))
-                g.task.cancel()  # martwy proces nie wróci: linia może od razu urodzić następcę
+                del line.guards[g.id]  # martwy proces nie wróci: linia może od razu urodzić następcę
+                g.task.cancel()
             elif p["start"] != g.start or not self.is_guard(p):
                 out.append(("ALARM", "straznik-bez-procesu", {"what": g.id, "pid": g.pid}))
             elif p.get("tracer"):
