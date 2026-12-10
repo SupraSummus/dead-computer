@@ -11,9 +11,16 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 przypięcie pamięci strażnika przy blokadzie jądra (`mlock=True` we wzorcu),
 strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known`.
 
-- Testament przy włączonych czynach: na prawdziwej instancji linia z `deeds` po restarcie zaczyna się od nowa (`linia-przerwana`).
-  Ta sama linia bez `deeds` przechodzi, a z `deeds` przechodzi też ręczne `guard KATALOG end` i start na działającym systemie.
-  Zawodzi więc koniec zamykania albo start w obrazie startowym; przyczyna nieznana.
+- Zapisy audytu giną przy starcie: po każdym restarcie UpCloud jądro liczy około 1745 zgubionych (`zgubione` w stanie jądra).
+  Dziedzic włącza zapis od razu, ale czyta gniazdo dopiero od pierwszej rundy, a start systemu to ponad tysiąc czynów.
+  Nadzorca to zgłasza, bo licznik jest w stanie jądra, ale czyny z tej chwili przepadają.
+- Czyny samego startu nie są skalibrowane: po restarcie UpCloud 1482 niewyjaśnione, 93 różne pary czynu i programu.
+  Najwięcej: zapisy `udevadm`, `bpf` z systemd, gniazda `chronyd`.
+- `tests/vm.py` nie ma przypadku dwóch linii na instancji ani obrazu startowego bez busyboksa.
+  Oba błędy (wyścig o przełączenie głównego systemu plików, `basename` w skrypcie) wyszły dopiero na prawdziwych instancjach.
+- Ostatnia runda zgłasza `zmienione-uprawnienia /boot/efi` na instancji z partycją EFI (OVH): przy końcu zamykania jest ona odmontowana.
+- Wzorzec zebrany tuż po starcie instancji ma pusty spis procesów, bo wszystkie są młodsze niż `min_age`.
+  Po następnym restarcie każdy proces jest wtedy nieznany; widać to tylko po `wzorzec-pominiety-proces`.
 - Dwie linie na instancji są dla siebie świadkami: każdy restart kończy się `restart-ze-swiadkiem` z procesami drugiej linii.
   Programy z `system-shutdown` systemd uruchamia naraz, więc żadna linia nie umiera ostatnia.
 - Linia rusza przed usługami, więc pierwsza próbka stanu po restarcie zgłasza `zniknal-nasluch` dla każdego nasłuchu ze wzorca.
@@ -29,7 +36,8 @@ strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known
 - Lista `deed_known` z tego pomiaru jest w `instancje.example/`.
   Ustalić, które wpisy są wspólne dla dystrybucji i powinny być domyślne.
 - `deploy.sh` wyłącza cloud-init od następnego startu, a z listy zniknęły jego wpisy, w tym `dash` z samym `sh`.
-  Sprawdzić na obu dostawcach, że instancja wstaje bez niego z siecią i że po restarcie nie ma niewyjaśnionych czynów.
+  Na OVH i UpCloud instancja wstaje bez niego z siecią.
+  Wzorzec trzeba zebrać po pierwszym starcie bez cloud-init: znika `/run/systemd/generator.early/multi-user.target.wants`.
 - Strażnik w Ruście na aarch64: buduje się, ale nikt go nie uruchomił.
 - Prawdziwa gra z atakującym przy włączonych czynach.
   Próba na sucho przeszła: dwie linie na instancji, restart, zero niewyjaśnionych alarmów.
@@ -98,7 +106,7 @@ Sprawdzone w maszynie wirtualnej (`tests/vm.py`: Ubuntu 24.04, systemd 255, init
 - Przerwa między ostatnią rundą a dziedzicem: [granice testamentu](docs/pomysly.md#przekazanie-klucza-przez-restart).
   `/run/initramfs` jest już we wzorcu i w ostatniej rundzie (`gap`).
   Scenariusz w `tests/vm.py`: dowiązanie `/run/initramfs` do katalogu z `exclude` i program `shutdown`, który zostawia znak na dysku, a nadzorca ma to zgłosić.
-  Sprawdzić na prawdziwej instancji, co obraz startowy zostawia w `/run/initramfs` i czy zmienia się to między startami (`fsck.log` jest w `exclude`).
+  Na Debianie 13 (OVH, UpCloud) obraz startowy zostawia tam tylko `fsck.log` i pusty `fsck-root`, a programu `shutdown` nie ma.
   Zostaje kod startowy poza systemem plików.
 - Prawdziwa instancja: GRUB, osobny `/boot` i partycja EFI, `deploy.sh` z nową linią.
   Ustawić `gap` tak, żeby ostatnia runda obejmowała wszystko, z czego maszyna startuje.
@@ -108,7 +116,7 @@ Sprawdzone w maszynie wirtualnej (`tests/vm.py`: Ubuntu 24.04, systemd 255, init
 - PID 1 powstaje przed dziedzicem, więc jądro nie zapisuje jego własnych czynów (np. dowiązań po `systemctl enable`).
   Daje je `audit=1` w wierszu poleceń jądra, ale wtedy bez demona audytu jądro odkłada zapisy dla niego, a po zapełnieniu kolejki liczy każdy jako zgubiony.
   Licznik `zgubione` w stanie jądra rośnie wtedy bez przerwy i przestaje cokolwiek znaczyć.
-- Politykę IMA strażnik dostaje od nadzorcy i ładuje przy pierwszej rundzie: nie sprawdzone na prawdziwej instancji.
+- Politykę IMA strażnik dostaje od nadzorcy i ładuje przy pierwszej rundzie: na OVH i UpCloud działa, także u dziedzica.
   Dawniej czytał ją z pliku na instancji, a `ima` w ustawieniach było przełącznikiem: dziś to lista reguł.
   Start systemu do tej chwili nie jest mierzony; ładowanie przy narodzinach wymaga odczytu `securityfs` bez uchwytów.
 - Testament niesie reguły audytu z chwili zapowiedzi dziedzica, więc zmiana `deeds` tuż przed restartem dociera do jądra dopiero z następnym.

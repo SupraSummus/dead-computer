@@ -12,6 +12,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
 use crate::json::{self, J};
@@ -28,7 +29,17 @@ fn remount(flags: libc::c_ulong) -> io::Result<()> {
     Ok(())
 }
 
+/// Główny system plików jest wspólny dla wszystkich linii instancji, a przełączenie go
+/// dotyczy każdej z nich. Dlatego linie robią to po kolei, pod zamkiem na jego katalogu:
+/// inaczej jedna zamknęłaby go drugiej w połowie zapisu.
 fn writable(work: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    let root = File::open("/")?;
+    while unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_EX) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e); // sygnał końca przychodzi właśnie wtedy, gdy strażnik pisze testament
+        }
+    }
     match work() {
         Err(e) if e.raw_os_error() == Some(libc::EROFS) => {
             remount(0)?;

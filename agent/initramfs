@@ -3,8 +3,10 @@
 # Główny system plików jest już zamontowany w ${rootmnt}, a nic z niego jeszcze nie ruszyło.
 # Strażnik, który znajdzie testament, jest dziedzicem; inaczej zaczyna linię od nowa.
 [ "$1" = prereqs ] && exit 0
+# Tylko to, co umie sama powłoka: obraz bez busyboksa nie ma nawet `basename`.
 for etc in "${rootmnt}"/etc/guardian/*/; do
-    name=$(basename "$etc")
+    name=${etc%/}
+    name=${name##*/}
     chroot "${rootmnt}" "/opt/guardian/$name/guard" "/etc/guardian/$name" </dev/null >/dev/null 2>&1 &
 done
 exit 0

@@ -37,7 +37,7 @@ tar -cf - \
     sudo systemctl disable --quiet --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
 
     # cloud-init wlewa przy każdym starcie polecenia do powłoki potokiem. Takiego czynu nie da
-    # się wąsko wyjaśnić: `sh` bez argumentów wykona cokolwiek. Po pierwszym starcie instancja
+    # się wąsko wyjaśnić: sh bez argumentów wykona cokolwiek. Po pierwszym starcie instancja
     # go nie potrzebuje, więc od następnego startu nie rusza.
     if [ -d /etc/cloud ]; then sudo touch /etc/cloud/cloud-init.disabled; fi
 
