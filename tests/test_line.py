@@ -232,7 +232,7 @@ class Line(unittest.TestCase):
         if cls.audit:
             cls.addClassCleanup(audit_restore, *cls.audit)
         cfg = dict(main.DEFAULTS, listen_host="127.0.0.1", listen_port=0, agent_ips=["127.0.0.1"],
-                   public_host="127.0.0.1", agent_dir=str(GUARD.parent), agent_etc=str(etc), roots=[str(cls.tree)], exclude=[],
+                   public_host="127.0.0.1", agent_dir=str(GUARD.parent), agent_etc=str(etc), roots=[str(cls.tree), str(cls.tree / "przerwa")], gap=[str(cls.tree / "przerwa")], exclude=[],
                    guards=GUARDS, round_interval=[0.05, 0.2], round_timeout=5, hold_max=1,
                    deeds=DEEDS if cls.audit else [],
                    deed_known=[["exec", "/**", "** znany-czyn"], ["write", "/**", "**/znany-czyn"]])
@@ -396,14 +396,21 @@ class Line(unittest.TestCase):
     def test_8_testament_carries_the_line(self):
         """Koniec systemu i jego start na jednej maszynie. Strażnicy zostawiają testament,
         a następny start jest dziedzicem, nie początkiem linii. Maszyna testu nie jest pusta,
-        więc ostatnia runda ma świadków i nadzorca to zgłasza."""
+        więc ostatnia runda ma świadków i nadzorca to zgłasza.
+        Ostatnia runda obejmuje też przerwę bez świadka: katalogu, z którego system coś wtedy
+        uruchomi, jeszcze nie ma, a dowiązanie w jego miejscu jest alarmem."""
         old, will = {g.id for g in self.sup.born()}, Path(self.etc) / "heir"
         wait(lambda: all(g.heir in self.sup.line.guards for g in self.sup.born()), "strażnicy nie dostali dziedziców")
+        heirs = {g.heir for g in self.sup.born()}
+        (self.tree / "przerwa").symlink_to(self.tmp)
         subprocess.run([GUARD, self.etc, "end"], check=True, timeout=30)  # to, co robi system na końcu zamykania
         self.assertTrue(will.exists())
         self.start_service(self.etc)
         self.saw("linia-po-restarcie")
         self.saw("restart-ze-swiadkiem")
+        # raport dziedzica to ostatnia runda: zwykłe rundy przychodzą od jego rodziców
+        wait(lambda: any(e["kind"] == "katalog-nieczytelny" and e["guard"] in heirs for e in self.events()),
+             "ostatnia runda nie objęła przerwy")
         wait(lambda: len(self.sup.born()) == GUARDS and not old & {g.id for g in self.sup.born()}, "linia nie odrosła z dziedzica")
         self.assertFalse(will.exists())
         self.assertNotIn("linia-przerwana", self.kinds())

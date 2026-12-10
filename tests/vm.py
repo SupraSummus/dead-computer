@@ -61,7 +61,7 @@ class Machine:
         run("chroot", str(self.tree), "systemctl", "enable", "--quiet", "systemd-networkd")
         run("cargo", "build", "--quiet", "--release", "--target", TARGET, cwd=ROOT / "agent")
         with tempfile.TemporaryDirectory() as files:  # to, co deploy.sh wysyła na instancję
-            for src in ("agent/policy.json", "agent/ima-policy", "agent/initramfs", "agent/target/%s/release/guard" % TARGET):
+            for src in ("agent/policy.json", "agent/initramfs", "agent/target/%s/release/guard" % TARGET):
                 shutil.copy(ROOT / src, files)
             shutil.copy(main.INSTANCES / NAME / "state/keys/instance.key", files)
             shutil.copy(main.STATE / "keys/supervisor.pub", files)

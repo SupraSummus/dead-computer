@@ -19,6 +19,8 @@ Zasady, które już zapadły:
 - Mechanizm zostaje tylko wtedy, gdy wykrywa coś, czego reszta nie widzi.
 - Zdarzenie zapisane przez jądro jest ważniejsze niż próbka: chwilę próbki może wybrać atakujący.
   Czyn to każde wywołanie, którym proces zmienia system, a narodziny procesu to czyn `exec`.
+- Restart instancji przerywa cykl: testament przenosi klucz, a nie świadka.
+  Restart jest więc zawsze zdarzeniem do oceny, a przerwę bez świadka tylko zawężamy.
 - Nadzorcy ufamy i nie pilnujemy go: jego restart jest zwykłą sprawą i nie zrywa linii.
   Dwie instancje, które pilnują się nawzajem, to układ wyższego rzędu, poza tym projektem.
 - Nadzorca to jeden proces i jeden port dla wszystkich swoich instancji.
