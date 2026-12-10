@@ -177,12 +177,18 @@ fn read(path: &str, limit: usize) -> Res<Vec<u8>> {
 static ALLOW: OnceLock<Vec<Vec<u8>>> = OnceLock::new(); // dopóki linia nie wczyta swojej polityki, nie wolno czytać niczego
 static IMA_POLICY: OnceLock<Vec<u8>> = OnceLock::new();
 
-/// Polityka linii z katalogu jej ustawień: zasięg odczytu (policy.json) i to, co jądro ma
-/// mierzyć (ima-policy). Raz, przy narodzinach linii, po ścieżce.
-pub fn load_policy(etc: &str) {
-    if let Ok(policy) = std::fs::read(format!("{}/ima-policy", etc)) {
-        let _ = IMA_POLICY.set(policy);
+/// Polityka pomiaru IMA od nadzorcy, po jednej regule na wpis. Do jądra trafia przed pierwszą
+/// rundą linii (`ready`).
+pub fn measure(rules: &J) {
+    let rules: Vec<&[u8]> = rules.list().unwrap_or(&[]).iter().filter_map(J::bytes).collect();
+    if !rules.is_empty() {
+        let _ = IMA_POLICY.set([rules.join(&b'\n'), vec![b'\n']].concat());
     }
+}
+
+/// Zasięg odczytu linii z katalogu jej ustawień (policy.json): o nim decyduje właściciel
+/// instancji. Raz, przy narodzinach linii, po ścieżce.
+pub fn load_policy(etc: &str) {
     let Ok(raw) = std::fs::read(format!("{}/policy.json", etc)) else {
         return;
     };

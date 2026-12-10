@@ -167,7 +167,7 @@ impl Guard {
 struct Will {
     heir: Guard,
     round: J,
-    audit: J,
+    records: J,
 }
 
 static mut WILL: Option<Will> = None;
@@ -245,7 +245,7 @@ fn heir(task: &J, key: &Key) -> J {
     *will() = Some(Will {
         heir,
         round: task.get("round").clone(),
-        audit: task.get("audit").clone(),
+        records: task.get("records").clone(),
     });
     obj![("heir", true)]
 }
@@ -257,7 +257,7 @@ pub fn end() -> ! {
         let began = Instant::now();
         let results = will.round.get("tasks").list().unwrap_or(&[]).iter().map(observe::run).collect();
         will.heir.report(&will.round, results, began.elapsed());
-        let _ = will::write(etc, &will.heir.dump().with("audit", will.audit));
+        let _ = will::write(etc, &will.heir.dump().with("records", will.records));
     }
     exit(0)
 }
@@ -316,8 +316,11 @@ fn serve(cfg: &Config, mut me: Guard, mut link: Link) -> Guard {
     }
 }
 
-/// Zapisy jądra, o które prosi nadzorca. Bez nich linia, która ma ich pilnować, nie powstaje.
-fn watch(spec: &J) {
+/// Zapisy jądra, o które prosi nadzorca: lista pomiarów i czyny procesów.
+/// Bez czynów linia, która ma ich pilnować, nie powstaje.
+fn watch(records: &J) {
+    observe::measure(records.get("ima"));
+    let spec = records.get("audit");
     if spec != &J::Null {
         if let Err(e) = audit::on(spec) {
             eprintln!("strażnik: zapis czynów nie daje się włączyć: {:?}", e);
@@ -334,7 +337,7 @@ fn genesis(cfg: &Config) -> Option<(Guard, Link)> {
         return None;
     }
     let key: Key = wire::unhex(init.get("k0").bytes()?)?.try_into().ok()?;
-    watch(init.get("audit"));
+    watch(init.get("records"));
     Some((Guard::born(init.get("guard_id").str()?.to_string(), key), link))
 }
 
@@ -343,7 +346,7 @@ fn genesis(cfg: &Config) -> Option<(Guard, Link)> {
 fn inherit(cfg: &Config, etc: &str) -> Option<(Guard, Link)> {
     let will = will::take(etc)?;
     let heir = Guard::load(&will)?;
-    watch(will.get("audit"));
+    watch(will.get("records"));
     let link = connect(cfg, &heir);
     Some((heir, link))
 }

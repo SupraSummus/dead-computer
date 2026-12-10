@@ -24,7 +24,7 @@ RUST_TARGET="$("${SSH[@]}" "$TARGET" uname -m)-unknown-linux-musl"
 (cd agent && cargo build --quiet --release --target "$RUST_TARGET")
 
 tar -cf - \
-  -C "$PWD/agent" policy.json ima-policy initramfs install.sh \
+  -C "$PWD/agent" policy.json initramfs install.sh \
   -C "$PWD/agent/target/$RUST_TARGET/release" guard \
   -C "$NADZORCA/instancje/$INSTANCJA/state/keys" instance.key \
   -C "$NADZORCA/state/keys" supervisor.pub |
@@ -35,6 +35,11 @@ tar -cf - \
 
     # Instancja ma się nie zmieniać sama: bez automatycznych aktualizacji.
     sudo systemctl disable --quiet --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
+
+    # cloud-init wlewa przy każdym starcie polecenia do powłoki potokiem. Takiego czynu nie da
+    # się wąsko wyjaśnić: `sh` bez argumentów wykona cokolwiek. Po pierwszym starcie instancja
+    # go nie potrzebuje, więc od następnego startu nie rusza.
+    if [ -d /etc/cloud ]; then sudo touch /etc/cloud/cloud-init.disabled; fi
 
     # Pamięć strażników: root nie przeczyta jej przez ptrace ani /proc/PID/mem (Yama),
     # ani przez /proc/kcore, /dev/mem i BPF (lockdown). Obu ustawień nie da się cofnąć
@@ -54,7 +59,7 @@ tar -cf - \
     # Stara linia kończy pracę, zanim zmieni się jej plik: po nim to polecenie ją poznaje.
     # Wdrożenie zaczyna nową linię, więc testament starej nie może zostać.
     if [ -x $DIR/guard ]; then sudo $DIR/guard $ETC end >/dev/null 2>&1 || true; fi
-    sudo rm -f $ETC/heir
+    sudo rm -f $ETC/heir $ETC/ima-policy  # polityka pomiaru przychodzi dziś od nadzorcy
     # linia sprzed przejścia do obrazu startowego była usługą systemd
     sudo systemctl disable --quiet --now guardian@$NAME 2>/dev/null || true
     sudo rm -f /etc/systemd/system/guardian@.service

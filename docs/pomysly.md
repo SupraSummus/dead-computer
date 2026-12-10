@@ -232,7 +232,7 @@ Trzy rzeczy okazały się prostsze, niż wyglądały.
   Raport jest podpisany kluczem dziedzica, a na dysk idzie klucz już po obrocie zapadki, więc kto przeczyta testament, nie podmieni raportu na czysty.
 - **Restart jest zerwaniem połączenia.** Dziedzic oddaje raport tą samą drogą, którą strażnik powtarza raport po zerwanym połączeniu, a nadzorca ocenia go jak każdy inny.
 
-W ostatniej rundzie są procesy, czyny z zamykania i pliki, od których zależy start: jądro, obraz startowy, program rozruchowy i sam strażnik.
+W ostatniej rundzie są procesy, czyny z zamykania i pliki, które wykonają się w przerwie bez świadka: program z końca zamykania, jądro, obraz startowy, program rozruchowy i sam strażnik.
 Skrypt w obrazie startowym uruchamia strażnika z dysku, zanim ruszy z niego cokolwiek innego.
 Wszystko, co wykonało się wcześniej, jest więc w plikach z tej rundy.
 Od narodzin dziedzic czyta zapisy jądra, więc to, co system uruchamia przy starcie, trafia do nadzorcy jako czyny, zanim jeszcze jest sieć.
@@ -243,12 +243,25 @@ Wyjaśnia ją dopiero `linia-po-restarcie`.
 Restart bez testamentu nadal zrywa linię.
 Taki alarm nie ma już niewinnego wyjaśnienia poza awarią.
 
+Restart pozostaje jednak przerwaniem cyklu.
+Przez restart przechodzi klucz, a nie świadek: między ostatnią rundą a narodzinami dziedzica nikt nie patrzy.
+Kto wykona w tej przerwie kod, ma klucz i dysk, a potem samą linię, i od środka tego nie widać.
+Stąd dwa kierunki, które się nie wykluczają.
+
+- **Restart jest zdarzeniem podejrzanym.** `linia-po-restarcie` to zawsze `WARN`, także po restarcie, który właściciel sam zlecił: atakujący może na taki poczekać albo wywołać własny.
+  Pewność wraca dopiero z zewnątrz (dysk sprawdzony w trybie ratunkowym) albo przez świadome uznanie, tak jak przy nowym wzorcu.
+- **Przerwę zawężamy, ile się da.** Ostatnia runda ma obejmować wszystko, co wykona się między nią a narodzinami dziedzica.
+  Pełna nigdy nie będzie: testament wyłapuje niestarannego atakującego, a starannego nie.
+
 Granice.
 To, czy strażnik był sam, mówi jądro, więc całość stoi na blokadzie jak reszta.
 Klucz leży na dysku, gdy maszyna jest wyłączona: kto ma wtedy dostęp do dysku, ten ma linię.
 Root może kazać strażnikowi skończyć w każdej chwili i przeczytać testament przy żywym systemie.
 Ma wtedy klucz dziedzica, ale raport jest już podpisany i pokazuje wszystko, co wtedy żyło: `restart-ze-swiadkiem`.
 Kod startowy poza systemem plików (MBR, partycja BIOS boot) nie jest w ostatniej rundzie, bo nie ma go we wzorcu.
+Zapis prosto na urządzenie blokowe nie jest czynem, więc podmieniony program rozruchowy może dołożyć własny obraz startowy, który przeczyta testament przed strażnikiem.
+Już po testamencie `systemd-shutdown` uruchamia plik `/run/initramfs/shutdown`, jeśli taki jest: ten program miałby klucz dziedzica i cały dysk.
+Dlatego `/run/initramfs` jest we wzorcu i w ostatniej rundzie (`gap` w `supervisor/main.py`), choć samej drogi nikt jeszcze nie uruchomił.
 Własnych czynów PID 1 jądro nie zapisuje, bo powstał on przed dziedzicem.
 
 ## Co z tego jest zbudowane
@@ -262,9 +275,9 @@ Własnych czynów PID 1 jądro nie zapisuje, bo powstał on przed dziedzicem.
 | Fabryka | Zostało z niej losowanie rund: które pliki, którą z dwóch dróg odczytu, jakie sprawdzenia. Strażnicy są jednakowi. Wymiana pokoleń i droga przez debugfs zostały usunięte: po przejściu na dziedziczenie kodu nie wykrywały niczego, czego nie widzi reszta. |
 | Strażnik rodzi strażnika | Jest. Z plików instancji powstaje tylko pierwszy strażnik linii. Następni są kopiami żywych, z kluczem wyliczonym z klucza rodzica, i niczego nie czytają przy tym z dysku. Rodzą się, gdy brakuje do zadanej liczby. Nowy początek linii jest alarmem. Osobnego agenta nie ma. |
 | Uchwyty zamiast ścieżek | Jest. Strażnik czyta względem uchwytów zebranych przy narodzinach linii, bez przechodzenia przez montowania i dowiązania. |
-| Lista pomiarów jądra (IMA) | Jest, jako sama obserwacja: jądro zapisuje hash każdego pliku, który staje się kodem, a nadzorca porównuje wpisy ze wzorcem. Włączane w konfiguracji nadzorcy. Nie sprawdzone na prawdziwej instancji. |
+| Lista pomiarów jądra (IMA) | Jest, jako sama obserwacja: jądro zapisuje hash każdego pliku, który staje się kodem, a nadzorca porównuje wpisy ze wzorcem. Politykę pomiaru podaje nadzorca, tak samo jak listę czynów. Nie sprawdzone na prawdziwej instancji. |
 | Czyny procesów | Jest, jako sama obserwacja: audyt jądra zapisuje wywołania, którymi proces zmienia system, każdy strażnik czyta zapisy z własnego gniazda, a nadzorca wymaga wyjaśnienia każdego w `deed_known`. Narodziny procesu (`execve` z wierszem poleceń) to jeden z czynów, obok zapisu do pliku, gniazda, montowania, modułu i sięgania do cudzego procesu. Zdarzenie zamiast próbki, tak jak przy liście pomiarów, a próbki zostają jako drugie spojrzenie. Sprawdzone tylko w teście na jednej maszynie. |
-| Ciągłość przez restart instancji | Jest: testament. Strażnik umiera ostatni i zostawia dziedzicowi klucz razem z raportem z ostatniej rundy, a dziedzic rodzi się w obrazie startowym i od razu czyta zapisy jądra. Sprawdzone w maszynie wirtualnej (Ubuntu 24.04), nie na prawdziwej instancji. |
+| Ciągłość przez restart instancji | Częściowo: testament przenosi klucz, a restart i tak jest zdarzeniem do oceny (`WARN`). Strażnik umiera ostatni i zostawia dziedzicowi klucz razem z raportem z ostatniej rundy, a dziedzic rodzi się w obrazie startowym i od razu czyta zapisy jądra. Sprawdzone w maszynie wirtualnej (Ubuntu 24.04), nie na prawdziwej instancji. |
 | Świadek bez przerw w obserwacji | Częściowo. Strażnik mierzy własny zegar i podaje najdłuższą przerwę pod podpisem zapadki, a nadzorca odejmuje czas pracy strażnika od czasu rundy. Wstrzymanie krótsze niż `hold_max` jest nadal ciche. |
 | Mniejszy root | Odrzucone bez próby. Okrojenie uprawnień PID 1 (`CapabilityBoundingSet`) zabiera je też samemu systemd, a ten potrzebuje ich przy starcie, choćby do montowania. Zapadki jądra (`modules_disabled`, `kexec_load_disabled`) blokują to, co czyny już pokazują, więc niczego nie wykrywają. |
 | Wzajemne pilnowanie strażników | Jest, bez osobnego mechanizmu: strażnik jest procesem jak każdy inny, a nadzorca porównuje listę procesów od jednego strażnika z tym, co wie o linii. |

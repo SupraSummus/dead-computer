@@ -338,10 +338,12 @@ class Supervisor:
         musi przyjść z tego samego."""
         if g.pid is None:
             if g.inherits:
-                # instancja przeszła restart: linia zaczyna się od nowa, ale z kluczem, który zna
+                # Instancja przeszła restart: linia zaczyna się od nowa, ale z kluczem, który zna.
+                # Przeszedł klucz, a nie świadek: tego, co działało w przerwie, nikt nie widział,
+                # więc restart zawsze jest do oceny przez właściciela (docs/pomysly.md).
                 line = self.fresh(holder)
                 line.guards[g.id] = g
-                self.events.emit("INFO", "linia-po-restarcie", guard=g.id, z=g.origin)
+                self.events.emit("WARN", "linia-po-restarcie", guard=g.id, z=g.origin)
             g.pid, g.start, g.since = pid, start, time.time()
             line.kin.add(pid)
             g.stream = stream
@@ -365,12 +367,17 @@ class Supervisor:
             self.events.emit("ALARM", "linia-przerwana", guards=len(self.born()), pid=pid)
         line = self.fresh(holder)
         g = self.expect(line, secrets.token_bytes(32), "dysk")
-        await stream.send({"t": "init", "guard_id": g.id, "k0": g.key.hex(), "audit": self.audit_spec()})
+        await stream.send({"t": "init", "guard_id": g.id, "k0": g.key.hex(), "records": self.records()})
         self.attach(line, g, pid, start, stream, holder)
         self.save()
 
+    def records(self):
+        """Co jądro instancji ma zapisywać dla tej linii: czyny procesów i listę pomiarów.
+        Włącza to pierwszy strażnik linii, a dziedzic dostaje to samo w testamencie."""
+        return {"audit": self.audit_spec(), "ima": self.cfg["ima"]}
+
     def audit_spec(self):
-        """Które zapisy jądra ma włączyć pierwszy strażnik linii.
+        """Reguły audytu dla czynów z `deeds`.
 
         Zapis do plików jądro zapisuje pod korzeniami wzorca. O tym, czy zapis leży we wzorcu,
         rozstrzyga nadzorca (`covers`). Wyjątki przekazane jądru tylko zmniejszają ruch, więc
@@ -404,19 +411,19 @@ class Supervisor:
         Jego pierwsza runda powstaje już teraz. Strażnik wykona ją na samym końcu zamykania
         systemu i zostawi raport w testamencie (agent/src/will.rs), a dziedzic odda go jak
         każdy raport z rundy wysłanej przed zerwaniem połączenia. Zapisy jądra, które dziedzic
-        ma włączyć zaraz po narodzinach, idą razem z zapowiedzią: nadzorcy przy tym nie będzie.
+        ma włączyć zaraz po narodzinach (`records`), idą razem z zapowiedzią: nadzorcy przy tym nie będzie.
         """
         task = self.announce_birth(line, parent)
         parent.heir = task["id"]
         self.ask(line.guards[parent.heir], self.last_tasks())
-        return {**task, "op": "heir", "round": line.guards[parent.heir].pending, "audit": self.audit_spec()}
+        return {**task, "op": "heir", "round": line.guards[parent.heir].pending, "records": self.records()}
 
     def last_tasks(self):
-        """Ostatnia runda przed restartem: kto jeszcze żyje, co ruszy przy starcie, zanim
-        ruszy dziedzic, i czyny z zamykania, których strażnik nie miał już jak oddać.
-        To drugie to pliki startowe i sam strażnik, czytane prosto z dysku."""
+        """Ostatnia runda przed restartem: kto jeszcze żyje, co wykona się w przerwie bez
+        świadka (`gap`) i czyny z zamykania, których strażnik nie miał już jak oddać.
+        Pliki z przerwy i sam strażnik są czytane prosto z dysku."""
         b, cfg = self.baseline, self.cfg
-        under = globs([p for d in (*cfg["boot"], cfg["agent_dir"], cfg["agent_etc"]) for p in (d, d + "/**")])
+        under = globs([p for d in (*cfg["gap"], cfg["agent_dir"], cfg["agent_etc"]) for p in (d, d + "/**")])
         files, dirs = ([p for p in ps if under.fullmatch(p)] for ps in (b.regular_files(), b.dirs()))
         via = "direct" if "direct" in cfg["views"] else "vfs"
         return [

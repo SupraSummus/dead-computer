@@ -1,9 +1,0 @@
-# Polityka pomiaru IMA: jądro zapisuje hash każdego pliku w chwili, gdy staje się kodem.
-# Tylko kod, bez zwykłych odczytów: dzięki temu każdy wpis na liście pomiarów jest czymś,
-# co zostało uruchomione, i nadzorca może wymagać, żeby było znane ze wzorca.
-measure func=BPRM_CHECK
-measure func=MMAP_CHECK mask=MAY_EXEC
-measure func=MODULE_CHECK
-measure func=FIRMWARE_CHECK
-measure func=KEXEC_KERNEL_CHECK
-measure func=KEXEC_INITRAMFS_CHECK

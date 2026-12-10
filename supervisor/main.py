@@ -53,11 +53,13 @@ DEFAULTS = {
         "/run/systemd/system", "/run/systemd/system.control", "/run/systemd/transient",
         "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late",
         "/run/udev/rules.d", "/run/tmpfiles.d",
+        # stąd systemd bierze program, który uruchamia na samym końcu zamykania (`gap`)
+        "/run/initramfs",
     ],
     "exclude": [
         "/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/log", "/var/cache",
         # zapisywane przy każdym starcie systemu
-        "/var/lib/systemd/random-seed",
+        "/var/lib/systemd/random-seed", "/run/initramfs/fsck.log",
         # zapisywane przy każdym obrocie dzienników
         "/var/lib/logrotate/status",
         # poprawka zegara, którą chrony zapisuje co godzinę
@@ -97,8 +99,11 @@ DEFAULTS = {
     # tam zostaje sama droga "vfs".
     "views": ["vfs", "direct"],
     # Lista pomiarów IMA: jądro zapisuje hash każdego pliku w chwili, gdy staje się kodem.
-    # Włączone oznacza, że instancja ma IMA z polityką z agent/ima-policy; jej brak to alarm.
-    "ima": False,
+    # To reguły polityki pomiaru, które pierwszy strażnik linii ładuje do jądra, np.
+    # "measure func=BPRM_CHECK". Mają obejmować tylko kod, bez zwykłych odczytów: wtedy każdy
+    # wpis jest czymś, co zostało uruchomione. Niepusta lista oznacza, że jądro instancji ma IMA.
+    # Jądro przyjmuje politykę raz na start systemu, więc zmiana listy wymaga restartu instancji.
+    "ima": [],
     # wzorce ścieżek z listy pomiarów, których nadzorca nie ocenia
     "ima_ignore": [],
     # Czyny procesów: jądro zapisuje wywołania, którymi proces zmienia system, a nadzorca
@@ -117,9 +122,11 @@ DEFAULTS = {
     # Zamknięcie ustawień audytu: po starcie linii reguł nie zmieni nikt, także strażnik,
     # aż do restartu instancji. Zmiana `deeds`, `roots` albo `exclude` wymaga wtedy restartu.
     "audit_lock": False,
-    # Katalogi z tym, co rusza przy starcie instancji, zanim ruszy strażnik: jądro, obraz
-    # startowy i program rozruchowy. Strażnik czyta je w swojej ostatniej rundzie przed restartem.
-    "boot": ["/boot"],
+    # Przerwa bez świadka: katalogi z tym, co wykona się po ostatniej rundzie strażnika i przed
+    # narodzinami dziedzica. Po jednej stronie restartu to program, do którego systemd przechodzi
+    # na końcu zamykania, po drugiej jądro, obraz startowy i program rozruchowy.
+    # Strażnik czyta je w swojej ostatniej rundzie.
+    "gap": ["/run/initramfs", "/boot"],
     # Programy, które w tej ostatniej rundzie mogą jeszcze żyć poza strażnikami.
     "last_alive": ["/usr/lib/systemd/systemd-shutdown"],
     # pokrętła kompromisu: więcej strażników i częstsze rundy to więcej zasobów instancji
@@ -156,6 +163,8 @@ def load_config(home=None):
                 cfg.update(json.load(f))
     if "name" not in cfg:
         sys.exit("config.json: brak nazwy nadzorcy (name)")
+    if not isinstance(cfg["ima"], list):  # dawniej przełącznik: z nim strażnik nie załadowałby żadnej polityki
+        sys.exit("config.json: `ima` to lista reguł polityki pomiaru (wzór: instancje.example/)")
     # Kod i ustawienia linii leżą na instancji pod nazwą jej nadzorcy.
     cfg.setdefault("agent_dir", "/opt/guardian/" + cfg["name"])
     cfg.setdefault("agent_etc", "/etc/guardian/" + cfg["name"])
