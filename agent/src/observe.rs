@@ -121,13 +121,15 @@ impl Handles {
 /// Woła to strażnik przed każdą rundą. Za pierwszym razem w linii zbiera uchwyty i ładuje
 /// politykę pomiaru IMA: potomkowie dziedziczą jedno i drugie.
 pub fn ready() {
+    let mut first = false;
     HANDLES.get_or_init(|| {
-        let handles = Handles::collect().ok();
-        if let (Some(_), Some(policy)) = (&handles, IMA_POLICY.get()) {
-            let _ = ima_load(policy);
-        }
-        handles
+        first = true;
+        Handles::collect().ok()
     });
+    // Dopiero teraz: plik polityki otwiera się przez uchwyty, a te są dostępne po zebraniu.
+    if let (true, Some(policy)) = (first, IMA_POLICY.get()) {
+        let _ = ima_load(policy);
+    }
 }
 
 fn unescape(field: &[u8]) -> Vec<u8> {

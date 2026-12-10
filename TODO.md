@@ -11,7 +11,17 @@ zero wpisów IMA spoza wzorca w zdrowym systemie, odczyt z pominięciem pamięci
 przypięcie pamięci strażnika przy blokadzie jądra (`mlock=True` we wzorcu),
 strażnik w Ruście i protokół bez TLS (x86_64), czyny procesów z `deed_known`.
 
-- Kalibracja przez dobę: dotąd linia strażników chodziła tylko przez próbę na sucho i kilka godzin ciszy.
+- Testament przy włączonych czynach: na prawdziwej instancji linia z `deeds` po restarcie zaczyna się od nowa (`linia-przerwana`).
+  Ta sama linia bez `deeds` przechodzi, a z `deeds` przechodzi też ręczne `guard KATALOG end` i start na działającym systemie.
+  Zawodzi więc koniec zamykania albo start w obrazie startowym; przyczyna nieznana.
+- Dwie linie na instancji są dla siebie świadkami: każdy restart kończy się `restart-ze-swiadkiem` z procesami drugiej linii.
+  Programy z `system-shutdown` systemd uruchamia naraz, więc żadna linia nie umiera ostatnia.
+- Linia rusza przed usługami, więc pierwsza próbka stanu po restarcie zgłasza `zniknal-nasluch` dla każdego nasłuchu ze wzorca.
+- Restart nadzorcy zostawia rundę w drodze dłużej niż `hold_max` i sam budzi `runda-przytrzymana`.
+- Dwa testy linii (restart nadzorcy, testament) nie przechodzą na maszynie z pulpitem.
+  Test ocenia wszystkie procesy maszyny, rundy trwają dłużej niż `round_timeout` i nadzorca zgłasza ciszę.
+- Kalibracja przez dobę: 28 godzin ciszy na strażniku w Ruście (ponad 200 przejść plików), potem obie linie zerwały się w tej samej sekundzie.
+  Najpewniej zawiniła maszyna nadzorcy (uśpienie albo sieć), ale tego nie sprawdzono.
 - Test parsera `ima_entry` (`agent/src/observe.rs`) na wierszach z prawdziwej listy pomiarów.
 - Czyny procesów (`deeds`): doba kalibracji.
   Dotąd 14 godzin na bezczynnym Debianie 13: 45 różnych czynów, wszystkie od połączeń SSH, crona i logowań.
